@@ -43,6 +43,365 @@ SLICES: tuple[str, ...] = ("executed_prefix", "unused_suffix", "full_horizon")
 #: Neutral sign classes. ``-0.0`` and ``+0.0`` both land in ``zero``.
 SIGN_LABELS: tuple[str, ...] = ("neg", "zero", "pos")
 
+
+PRECISION_ALIASES: dict[str, str] = {
+    "bf16": "bf16",
+    "int8_dynamic": "int8",
+    "fp8_static": "fp8",
+}
+
+
+def engine_precision(label: str) -> str:
+    """Map a report label to the public precision accepted by load_policy."""
+    try:
+        return PRECISION_ALIASES[label]
+    except KeyError as exc:
+        raise ContractError(
+            f"unsupported precision label {label!r}; expected one of "
+            f"{sorted(PRECISION_ALIASES)}"
+        ) from exc
+
+
+@dataclass(frozen=True)
+class PairedSample:
+    """One explicitly selected observation and its one-and-only saved noise."""
+
+    sample_id: str
+    path: Path
+    observation: Mapping[str, Any]
+    noise: np.ndarray
+    observation_sha256: str
+    noise_sha256: str
+
+
+def validate_noise(
+    noise: np.ndarray,
+    *,
+    horizon: int,
+    model_action_dim: int,
+) -> np.ndarray:
+    """Validate the exact latent contract and return a contiguous float32 view."""
+    array = np.asarray(noise)
+    expected = (int(horizon), int(model_action_dim))
+    if array.shape != expected:
+        raise ContractError(f"noise shape {array.shape}, expected {expected}")
+    if array.dtype != np.dtype(np.float32):
+        raise ContractError(f"noise dtype {array.dtype}, expected float32")
+    if not np.isfinite(array).all():
+        raise ContractError("noise contains NaN or Inf")
+    return np.ascontiguousarray(array)
+
+
+def load_paired_samples(
+    observation_dir: str | Path,
+    noise_path: str | Path,
+    sample_ids: Sequence[str],
+    *,
+    image_keys: Sequence[str],
+    state_key: str,
+    prompt_key: str,
+    state_dim: int,
+    horizon: int,
+    model_action_dim: int,
+) -> list[PairedSample]:
+    """Load explicit sample ids; never choose, broadcast, or regenerate noise."""
+    names = list(sample_ids)
+    if not names:
+        raise ContractError("at least one --sample-ids entry is required")
+    if len(names) != len(set(names)):
+        raise ContractError("--sample-ids contains duplicates")
+    for name in names:
+        if not name or Path(name).name != name or name in {".", ".."}:
+            raise ContractError(f"unsafe sample id {name!r}")
+
+    root = Path(observation_dir)
+    bank_path = Path(noise_path)
+    with np.load(bank_path, allow_pickle=False) as bank:
+        arrays = {key: np.array(bank[key]) for key in bank.files}
+
+    mapping: dict[str, str] = {}
+    if "__meta_json__" in arrays:
+        document = json.loads(str(arrays["__meta_json__"]))
+        entries = (
+            document
+            if isinstance(document, list)
+            else [{"sample_id": key, "key": value} for key, value in document.items()]
+        )
+        for item in entries:
+            sample_id = str(item["sample_id"])
+            key = str(item["key"])
+            if sample_id in mapping:
+                raise ContractError(f"noise bank repeats sample_id {sample_id!r}")
+            mapping[sample_id] = key
+
+    selected_keys: list[str] = []
+    samples: list[PairedSample] = []
+    for name in names:
+        key = name if name in arrays else mapping.get(name)
+        if key is None or key not in arrays:
+            raise ContractError(f"noise bank has no entry for sample_id {name!r}")
+        if key in selected_keys:
+            raise ContractError(f"noise key {key!r} is reused by multiple sample ids")
+        selected_keys.append(key)
+        noise = validate_noise(
+            arrays[key], horizon=horizon, model_action_dim=model_action_dim
+        )
+        observation_path = root / f"{name}.npz"
+        if not observation_path.is_file():
+            raise ContractError(f"missing observation file {observation_path}")
+        with np.load(observation_path, allow_pickle=False) as data:
+            observation = {key: np.array(data[key]) for key in data.files}
+        required = [*image_keys, state_key, prompt_key]
+        missing = [key for key in required if key not in observation]
+        if missing:
+            raise ContractError(
+                f"observation {name!r} is missing LIBERO fields {missing}; "
+                f"expected {required}"
+            )
+        if len(image_keys) != 2:
+            raise ContractError("LIBERO v1 requires exactly two image keys")
+        for image_key in image_keys:
+            image = observation[image_key]
+            if image.dtype != np.uint8 or image.ndim != 3 or image.shape[-1] != 3:
+                raise ContractError(
+                    f"observation {name!r} field {image_key!r} must be uint8 HWC3, "
+                    f"got {image.dtype} {image.shape}"
+                )
+        state = observation[state_key]
+        if state.shape != (int(state_dim),) or state.dtype.kind != "f":
+            raise ContractError(
+                f"observation {name!r} state must be float [{state_dim}], "
+                f"got {state.dtype} {state.shape}"
+            )
+        if not np.isfinite(state).all():
+            raise ContractError(f"observation {name!r} state contains NaN or Inf")
+        prompt = observation[prompt_key]
+        if prompt.shape != () or not isinstance(prompt.item(), str):
+            raise ContractError(f"observation {name!r} prompt must be a scalar string")
+        samples.append(
+            PairedSample(
+                sample_id=name,
+                path=observation_path,
+                observation=observation,
+                noise=noise,
+                observation_sha256=sha256_file(observation_path),
+                noise_sha256=sha256_array(noise),
+            )
+        )
+    return samples
+
+
+def arrays_from_result(
+    result: Mapping[str, Any], contract: ComparisonContract
+) -> dict[str, np.ndarray]:
+    """Require both raw model output and unnormalized LIBERO actions."""
+    if "actions" not in result or "normalized_actions" not in result:
+        raise ContractError("policy result must contain actions and normalized_actions")
+    actions = np.asarray(result["actions"], dtype=np.float32)
+    normalized = np.asarray(result["normalized_actions"], dtype=np.float32)
+    if actions.shape != (contract.horizon, contract.valid_action_dim):
+        raise ContractError(
+            f"policy_actions shape {actions.shape}, expected "
+            f"{(contract.horizon, contract.valid_action_dim)}"
+        )
+    if normalized.shape != (contract.horizon, contract.full_action_dim):
+        raise ContractError(
+            f"normalized_model shape {normalized.shape}, expected "
+            f"{(contract.horizon, contract.full_action_dim)}"
+        )
+    return {
+        "normalized_model": np.ascontiguousarray(normalized),
+        "policy_actions": np.ascontiguousarray(actions),
+    }
+
+
+def verify_noise_echo(result: Mapping[str, Any], noise: np.ndarray) -> str:
+    """Verify the latent that reached the locked Pi05Policy inference path."""
+    if "noise" not in result:
+        raise ContractError("policy result does not echo the explicit noise")
+    echoed = validate_noise(
+        np.asarray(result["noise"]),
+        horizon=noise.shape[0],
+        model_action_dim=noise.shape[1],
+    )
+    if not np.array_equal(echoed, noise):
+        raise ContractError("policy result noise differs from the supplied noise")
+    return sha256_array(echoed)
+
+
+def checkpoint_manifest(
+    model_dir: str | Path,
+    *,
+    checkpoint: str | Path | None = None,
+    tokenizer_path: str | Path | None = None,
+    norm_stats: str | Path | None = None,
+    norm_key: str = "actions",
+    horizon: int = 50,
+    model_action_dim: int = 32,
+    valid_action_dim: int = 7,
+) -> dict[str, Any]:
+    """Fail-closed, weight-free checkpoint/tokenizer/normalization preflight."""
+    from apxinf.checkpoints import (
+        CheckpointError,
+        detect_checkpoint,
+        resolve_tokenizer,
+    )
+    from apxinf.checkpoints.descriptor import IDENTITY, IDENTITY_MISSING_STATS
+
+    root = Path(model_dir)
+    if not root.is_dir():
+        raise ContractError(f"checkpoint directory {root} does not exist")
+    try:
+        layout = detect_checkpoint(root, norm_stats=norm_stats, norm_key=norm_key)
+    except CheckpointError as exc:
+        raise ContractError(str(exc)) from exc
+
+    config: dict[str, Any] = {}
+    config_path = root / "config.json"
+    if config_path.is_file():
+        config = json.loads(config_path.read_text(encoding="utf-8"))
+    actual_horizon = int(
+        config.get("chunk_size") or layout.arch.get("action_horizon") or 0
+    )
+    actual_model_dim = int(
+        config.get("max_action_dim") or layout.arch.get("action_dim") or 0
+    )
+    if actual_horizon != int(horizon):
+        raise ContractError(f"checkpoint horizon {actual_horizon}, expected {horizon}")
+    if actual_model_dim != int(model_action_dim):
+        raise ContractError(
+            f"checkpoint model_action_dim {actual_model_dim}, expected {model_action_dim}"
+        )
+
+    plan = layout.normalization
+    spec = None if plan is None else plan.action
+    if spec is None or spec.mode == IDENTITY or spec.status == IDENTITY_MISSING_STATS:
+        raise ContractError(
+            "checkpoint has no resolved action normalization statistics; "
+            "identity passthrough is not accepted as policy_actions"
+        )
+    if spec.width != int(valid_action_dim):
+        raise ContractError(
+            f"action normalization width {spec.width}, expected {valid_action_dim}"
+        )
+
+    tokenizer = resolve_tokenizer(root, tokenizer_path)
+    if norm_stats is not None:
+        normalization_source = Path(norm_stats)
+    elif layout.norm_stats is not None:
+        normalization_source = Path(layout.norm_stats)
+    else:
+        normalization_source = Path(spec.source)
+    if not normalization_source.is_file():
+        raise ContractError(
+            f"normalization source {normalization_source} is not a file"
+        )
+
+    weights = Path(checkpoint) if checkpoint is not None else root / "model.safetensors"
+    if not weights.is_file():
+        raise ContractError(f"checkpoint weights not found: {weights}")
+
+    files: dict[str, dict[str, Any]] = {}
+    for label, file_path in (
+        ("checkpoint", weights),
+        ("config", config_path),
+        ("metadata", root / "metadata.pt"),
+        ("policy_preprocessor", root / "policy_preprocessor.json"),
+        ("policy_postprocessor", root / "policy_postprocessor.json"),
+        ("normalization", normalization_source),
+        ("tokenizer", tokenizer),
+    ):
+        if file_path.is_file():
+            files[label] = {
+                "path": str(file_path.resolve()),
+                "bytes": file_path.stat().st_size,
+                "sha256": sha256_file(file_path),
+            }
+    return {
+        "model_dir": str(root.resolve()),
+        "layout": layout.format,
+        "action_horizon": actual_horizon,
+        "model_action_dim": actual_model_dim,
+        "valid_action_dim": spec.width,
+        "normalization_mode": spec.mode,
+        "normalization_status": spec.status,
+        "norm_key": norm_key,
+        "files": files,
+    }
+
+
+def validate_policy_metadata(
+    metadata: Mapping[str, Any],
+    *,
+    report_label: str,
+    contract: ComparisonContract,
+) -> None:
+    """Check the loaded policy still serves the exact paired-inference contract."""
+    expected_variant = {
+        "bf16": "bf16",
+        "int8_dynamic": "int8_dynamic",
+        "fp8_static": "fp8_static",
+    }[report_label]
+    checks = {
+        "model_type": "pi05",
+        "action_horizon": contract.horizon,
+        "model_action_dim": contract.full_action_dim,
+        "action_dim": contract.valid_action_dim,
+        "model_variant": expected_variant,
+    }
+    for key, expected in checks.items():
+        actual = metadata.get(key)
+        if actual != expected:
+            raise ContractError(
+                f"loaded policy metadata {key}={actual!r}, expected {expected!r}"
+            )
+    normalization = metadata.get("normalization") or {}
+    action = str(normalization.get("action", ""))
+    if action.startswith("identity") or not action:
+        raise ContractError(
+            f"loaded policy action normalization is not resolved: {action!r}"
+        )
+
+
+def repeatability_block(
+    baseline: Sequence[SampleRecord],
+    candidate: Sequence[SampleRecord],
+    contract: ComparisonContract,
+) -> dict[str, Any]:
+    """Per-sample and overall same-precision error, including max absolute error."""
+    validate_contract(baseline, candidate, contract)
+    samples = []
+    overall_max: float | None = None
+    for base, cand in zip(baseline, candidate):
+        domain_stats = {}
+        for domain in sorted(base.arrays):
+            diff = np.asarray(cand.arrays[domain], dtype=np.float64) - np.asarray(
+                base.arrays[domain], dtype=np.float64
+            )
+            domain_stats[domain] = _stats(diff)
+        finite_maxima = [
+            stats["max_abs"]
+            for stats in domain_stats.values()
+            if stats["max_abs"] is not None and np.isfinite(stats["max_abs"])
+        ]
+        sample_max = max(finite_maxima) if finite_maxima else None
+        if sample_max is not None:
+            overall_max = (
+                sample_max if overall_max is None else max(overall_max, sample_max)
+            )
+        samples.append(
+            {
+                "sample_id": base.sample_id,
+                "domains": domain_stats,
+                "max_abs": sample_max,
+                "non_finite": sum(
+                    stats["non_finite"] for stats in domain_stats.values()
+                ),
+            }
+        )
+    return {"samples": samples, "max_abs": overall_max}
+
+
 #: Control-semantics grouping of the first seven action dimensions. The names follow
 #: the command decomposition the LIBERO evaluator and the robot presets already use.
 CONTROL_GROUPS: tuple[tuple[str, int, int], ...] = (
@@ -77,7 +436,9 @@ class ComparisonContract:
         if self.full_action_dim < 1 or self.valid_action_dim < 1:
             raise ContractError("action dimensions must be positive")
         if self.full_action_dim < self.valid_action_dim:
-            raise ContractError("full_action_dim cannot be smaller than valid_action_dim")
+            raise ContractError(
+                "full_action_dim cannot be smaller than valid_action_dim"
+            )
         if not 0 <= self.gripper_dim < self.valid_action_dim:
             raise ContractError("gripper_dim must index a valid action dimension")
         if self.gripper_domain not in DOMAINS:
@@ -85,7 +446,11 @@ class ComparisonContract:
 
     def domain_width(self, domain: str) -> int:
         """Widths differ per domain: only the model domain carries padding."""
-        return self.full_action_dim if domain == "normalized_model" else self.valid_action_dim
+        return (
+            self.full_action_dim
+            if domain == "normalized_model"
+            else self.valid_action_dim
+        )
 
     def slices(self) -> dict[str, tuple[int, int]]:
         return {
@@ -155,7 +520,9 @@ def validate_contract(
         seen = set()
         for record in records:
             if record.sample_id in seen:
-                raise ContractError(f"{side} bundle repeats sample_id {record.sample_id!r}")
+                raise ContractError(
+                    f"{side} bundle repeats sample_id {record.sample_id!r}"
+                )
             seen.add(record.sample_id)
             if record.precision != precision:
                 raise ContractError(
@@ -163,7 +530,9 @@ def validate_contract(
                     f"expected {precision!r}"
                 )
             if not record.arrays:
-                raise ContractError(f"{side} sample {record.sample_id!r} carries no action domain")
+                raise ContractError(
+                    f"{side} sample {record.sample_id!r} carries no action domain"
+                )
             for domain, array in record.arrays.items():
                 if domain not in DOMAINS:
                     raise ContractError(f"unknown action domain {domain!r}")
@@ -202,14 +571,24 @@ def sign_class(values: np.ndarray) -> np.ndarray:
 
 
 def _class_counts(classes: np.ndarray) -> dict[str, int]:
-    return {label: int((classes == value).sum()) for value, label in zip((-1, 0, 1), SIGN_LABELS)}
+    return {
+        label: int((classes == value).sum())
+        for value, label in zip((-1, 0, 1), SIGN_LABELS)
+    }
 
 
 def _stats(diff: np.ndarray) -> dict[str, Any]:
     finite = np.isfinite(diff)
     good = int(finite.sum())
     if good == 0:
-        return {"n": 0, "non_finite": int(diff.size), "mae": None, "rmse": None, "max_abs": None, "bias": None}
+        return {
+            "n": 0,
+            "non_finite": int(diff.size),
+            "mae": None,
+            "rmse": None,
+            "max_abs": None,
+            "bias": None,
+        }
     values = diff[finite]
     magnitude = np.abs(values)
     return {
@@ -238,7 +617,12 @@ def _control_groups(window: np.ndarray) -> dict[str, Any] | None:
     groups = {}
     for name, low, high in CONTROL_GROUPS:
         stats = _stats(window[:, :, low:high])
-        groups[name] = {"rows": [low, high], **{key: stats[key] for key in ("n", "non_finite", "mae", "rmse", "max_abs")}}
+        groups[name] = {
+            "rows": [low, high],
+            **{
+                key: stats[key] for key in ("n", "non_finite", "mae", "rmse", "max_abs")
+            },
+        }
     return groups
 
 
@@ -267,11 +651,18 @@ def _domain_block(
             "max_abs": float(np.abs(pad[finite]).max()) if finite.any() else None,
             "non_finite": int(pad.size - finite.sum()),
         }
-    return {"width": int(diff.shape[-1]), "valid_dims": valid, "slices": slices, "padding": padding}
+    return {
+        "width": int(diff.shape[-1]),
+        "valid_dims": valid,
+        "slices": slices,
+        "padding": padding,
+    }
 
 
 def _gripper_block(
-    baseline: Sequence[SampleRecord], candidate: Sequence[SampleRecord], contract: ComparisonContract
+    baseline: Sequence[SampleRecord],
+    candidate: Sequence[SampleRecord],
+    contract: ComparisonContract,
 ) -> dict[str, Any] | None:
     domain = contract.gripper_domain
     if not all(domain in record.arrays for record in baseline):
@@ -280,8 +671,18 @@ def _gripper_block(
         return None
     slices = {}
     for name, (low, high) in contract.slices().items():
-        base = np.stack([np.asarray(r.arrays[domain])[low:high, contract.gripper_dim] for r in baseline])
-        cand = np.stack([np.asarray(r.arrays[domain])[low:high, contract.gripper_dim] for r in candidate])
+        base = np.stack(
+            [
+                np.asarray(r.arrays[domain])[low:high, contract.gripper_dim]
+                for r in baseline
+            ]
+        )
+        cand = np.stack(
+            [
+                np.asarray(r.arrays[domain])[low:high, contract.gripper_dim]
+                for r in candidate
+            ]
+        )
         base = base.astype(np.float64)
         cand = cand.astype(np.float64)
         usable = np.isfinite(base) & np.isfinite(cand)
@@ -302,11 +703,14 @@ def _gripper_block(
     return {"domain": domain, "dim": contract.gripper_dim, "slices": slices}
 
 
-def _mae_prefix(record_base: np.ndarray, record_cand: np.ndarray, contract: ComparisonContract) -> float | None:
+def _mae_prefix(
+    record_base: np.ndarray, record_cand: np.ndarray, contract: ComparisonContract
+) -> float | None:
     low, high = contract.slices()["executed_prefix"]
-    window = record_cand[low:high, : contract.valid_action_dim].astype(np.float64) - record_base[
-        low:high, : contract.valid_action_dim
-    ]
+    window = (
+        record_cand[low:high, : contract.valid_action_dim].astype(np.float64)
+        - record_base[low:high, : contract.valid_action_dim]
+    )
     finite = np.isfinite(window)
     return float(np.abs(window[finite]).mean()) if finite.any() else None
 
@@ -319,7 +723,9 @@ def compare_outputs(
     """Compare two validated bundles and return the strict report."""
     validate_contract(baseline, candidate, contract)
 
-    available = [domain for domain in DOMAINS if all(domain in r.arrays for r in baseline)]
+    available = [
+        domain for domain in DOMAINS if all(domain in r.arrays for r in baseline)
+    ]
     domains: dict[str, Any] = {}
     for domain in DOMAINS:
         if domain not in available:
@@ -330,20 +736,40 @@ def compare_outputs(
         domains[domain] = _domain_block(base, cand, contract)
 
     metric_domain = next(
-        (domain for domain in ("policy_actions", "env_step_actions", "normalized_model") if domain in available),
+        (
+            domain
+            for domain in ("policy_actions", "env_step_actions", "normalized_model")
+            if domain in available
+        ),
         available[0],
     )
 
     samples = []
     for base, cand in zip(baseline, candidate):
-        finite = all(np.isfinite(np.asarray(v)).all() for r in (base, cand) for v in r.arrays.values())
+        finite = all(
+            np.isfinite(np.asarray(v)).all()
+            for r in (base, cand)
+            for v in r.arrays.values()
+        )
+        sample_domains = {
+            domain: _domain_block(
+                np.asarray(base.arrays[domain])[None, ...],
+                np.asarray(cand.arrays[domain])[None, ...],
+                contract,
+            )
+            for domain in sorted(base.arrays)
+        }
         samples.append(
             {
                 "sample_id": base.sample_id,
                 "status": "ok" if finite else "non_finite",
                 "mae_executed_prefix": _mae_prefix(
-                    np.asarray(base.arrays[metric_domain]), np.asarray(cand.arrays[metric_domain]), contract
+                    np.asarray(base.arrays[metric_domain]),
+                    np.asarray(cand.arrays[metric_domain]),
+                    contract,
                 ),
+                "domains": sample_domains,
+                "gripper": _gripper_block([base], [cand], contract),
             }
         )
 
@@ -353,7 +779,11 @@ def compare_outputs(
         if block
         for name in SLICES
     )
-    status = "failed" if non_finite_total or any(s["status"] != "ok" for s in samples) else "ok"
+    status = (
+        "failed"
+        if non_finite_total or any(s["status"] != "ok" for s in samples)
+        else "ok"
+    )
 
     return {
         "schema": SCHEMA_VERSION,
@@ -389,7 +819,9 @@ def evaluate_gates(
             reasons.append("prefix_mae_exceeds")
 
     if fail_on_gripper_flip:
-        gripper = (report.get("gripper") or {}).get("slices", {}).get("executed_prefix", {})
+        gripper = (
+            (report.get("gripper") or {}).get("slices", {}).get("executed_prefix", {})
+        )
         rate = gripper.get("disagreement_rate")
         if not isinstance(rate, (int, float)) or not np.isfinite(rate):
             reasons.append("missing_gripper_rate")
@@ -410,7 +842,9 @@ def write_report(report: Mapping[str, Any], path: str | Path) -> None:
     target = Path(path)
     target.parent.mkdir(parents=True, exist_ok=True)
     temporary = target.with_name(target.name + ".tmp")
-    temporary.write_text(json.dumps(report, indent=2, allow_nan=False) + "\n", encoding="utf-8")
+    temporary.write_text(
+        json.dumps(report, indent=2, allow_nan=False) + "\n", encoding="utf-8"
+    )
     os.replace(temporary, target)
 
 
@@ -442,7 +876,8 @@ def load_bundle(path: str | Path) -> list[SampleRecord]:
         records = []
         for item in meta["records"]:
             arrays = {
-                domain: np.array(data[f"{item['sample_id']}|{domain}"]) for domain in item["domains"]
+                domain: np.array(data[f"{item['sample_id']}|{domain}"])
+                for domain in item["domains"]
             }
             records.append(
                 SampleRecord(
@@ -460,5 +895,7 @@ def environment_manifest(files: Iterable[str | Path] = ()) -> dict[str, Any]:
     return {
         "python": platform.python_version(),
         "numpy": np.__version__,
-        "files": {str(Path(path)): sha256_file(path) for path in files if Path(path).is_file()},
+        "files": {
+            str(Path(path)): sha256_file(path) for path in files if Path(path).is_file()
+        },
     }

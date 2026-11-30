@@ -1,28 +1,32 @@
 #!/usr/bin/env python3
-"""Compare two action bundles produced from identical inputs, with an optional CI gate.
+"""Compare offline action bundles or run strict real-checkpoint paired inference.
 
-Offline (no torch, no engine)::
+Offline comparison::
 
     scripts/compare_pi05_precision.py compare \
-        --baseline runs/bf16.npz --candidate runs/int8_dynamic.npz --out runs/cmp \
-        --max-prefix-mae 0.02 --fail-on-gripper-flip
+        --baseline runs/bf16.npz --candidate runs/int8_dynamic.npz --out runs/cmp
 
-Paired inference (loads one checkpoint at two precisions over the same captured
-observations and saved ``[H, 32]`` noise, then writes both bundles and the report)::
+Real-checkpoint v1 (explicit ids and an existing noise bank are mandatory)::
 
     scripts/compare_pi05_precision.py run \
-        --model-dir /path/ckpt --observations devlocal/obs_50 --noise noise_50x32.npz \
-        --precisions bf16,int8_dynamic --out runs/cmp
+        --model-dir /path/pi05_libero_base \
+        --observations /path/obs_50 --sample-ids libero-000,libero-001,libero-002 \
+        --noise /path/saved_noise_50x32.npz \
+        --tokenizer /path/tokenizer.model --norm-stats /path/norm_stats.json \
+        --precisions bf16,int8_dynamic --out runs/paired-v1
 
-Exit codes: ``0`` gate passed, ``1`` contract or data error, ``2`` inference failure,
-``3`` gate failed.
+For BF16/BF16 repeatability, pass `--precisions bf16,bf16` and declare
+`--repeatability-max-abs` before the run. Exit codes: 0 passed, 1 contract/data
+error, 2 inference failure, 3 gate failed.
 """
 
 from __future__ import annotations
 
 import argparse
+import importlib.metadata
 import json
-import os
+import platform
+import subprocess
 import sys
 from pathlib import Path
 
@@ -34,13 +38,19 @@ from apxinf_robo.precision_compare import (
     ComparisonContract,
     ContractError,
     SampleRecord,
+    arrays_from_result,
+    checkpoint_manifest,
     compare_outputs,
+    engine_precision,
     environment_manifest,
     evaluate_gates,
     load_bundle,
+    load_paired_samples,
+    repeatability_block,
     save_bundle,
-    sha256_array,
     sha256_file,
+    validate_policy_metadata,
+    verify_noise_echo,
     write_report,
 )
 
@@ -51,7 +61,10 @@ EXIT_GATE = 3
 
 
 def _contract_from(
-    args: argparse.Namespace, *, baseline: str | None = None, candidate: str | None = None
+    args: argparse.Namespace,
+    *,
+    baseline: str | None = None,
+    candidate: str | None = None,
 ) -> ComparisonContract:
     return ComparisonContract(
         horizon=args.horizon,
@@ -61,7 +74,8 @@ def _contract_from(
         gripper_dim=args.gripper_dim,
         gripper_domain=args.gripper_domain,
         baseline_precision=baseline or getattr(args, "baseline_precision", "bf16"),
-        candidate_precision=candidate or getattr(args, "candidate_precision", "int8_dynamic"),
+        candidate_precision=candidate
+        or getattr(args, "candidate_precision", "int8_dynamic"),
     )
 
 
@@ -72,6 +86,20 @@ def _finish(report: dict, args: argparse.Namespace) -> int:
         fail_on_gripper_flip=args.fail_on_gripper_flip,
         domain=args.gate_domain,
     )
+    repeatability = report.get("repeatability")
+    if repeatability is not None:
+        tolerance = args.repeatability_max_abs
+        observed = repeatability.get("max_abs")
+        if tolerance is None:
+            gate["reasons"].append("missing_repeatability_tolerance")
+        elif observed is None or not np.isfinite(observed):
+            gate["reasons"].append("missing_repeatability_max_abs")
+        elif float(observed) > float(tolerance):
+            gate["reasons"].append("repeatability_max_abs_exceeds")
+        gate["repeatability_max_abs"] = tolerance
+        gate["observed_repeatability_max_abs"] = observed
+        if gate["reasons"]:
+            gate["status"] = "failed"
     report["gates"] = gate
     out = Path(args.out)
     write_report(report, out / "report.json" if out.suffix != ".json" else out)
@@ -90,9 +118,7 @@ def _finish(report: dict, args: argparse.Namespace) -> int:
             sort_keys=True,
         )
     )
-    if gate["status"] != "passed":
-        return EXIT_GATE
-    return EXIT_OK
+    return EXIT_OK if gate["status"] == "passed" else EXIT_GATE
 
 
 def cmd_compare(args: argparse.Namespace) -> int:
@@ -108,170 +134,325 @@ def cmd_compare(args: argparse.Namespace) -> int:
     return _finish(report, args)
 
 
-def _load_observations(directory: Path, limit: int | None) -> list[tuple[str, Path, dict]]:
-    paths = sorted(Path(directory).glob("*.npz"))
-    if limit is not None:
-        paths = paths[:limit]
-    if not paths:
-        raise ValueError(f"no *.npz observations under {directory}")
-    loaded = []
-    for path in paths:
-        with np.load(path, allow_pickle=False) as data:
-            loaded.append((path.stem, path, {key: np.array(data[key]) for key in data.files}))
-    return loaded
-
-
-def _noise_bank(path: Path | None, names: list[str], shape: tuple[int, int], seed: int) -> dict[str, np.ndarray]:
-    if path is None:
-        bank = {}
-        for index, name in enumerate(sorted(names)):
-            bank[name] = np.random.default_rng([seed, index]).standard_normal(shape).astype(np.float32)
-        return bank
-    with np.load(path, allow_pickle=False) as data:
-        arrays = {key: np.array(data[key]) for key in data.files}
-    if all(name in arrays for name in names):
-        return {name: np.ascontiguousarray(arrays[name], dtype=np.float32) for name in names}
-    single = [value for value in arrays.values() if value.shape == shape]
-    if len(single) == 1:
-        return {name: np.ascontiguousarray(single[0], dtype=np.float32) for name in names}
-    raise ValueError(f"{path} does not key noise by sample_id and holds no single {shape} array")
-
-
 def _payload(observation: dict) -> dict:
-    """0-d unicode prompt arrays become ``str``; everything else stays an array."""
-    return {key: (value.item() if value.dtype.kind == "U" else value) for key, value in observation.items()}
+    return {
+        key: (value.item() if value.dtype.kind == "U" else value)
+        for key, value in observation.items()
+    }
 
 
-def _domain_of(actions: np.ndarray, contract: ComparisonContract) -> str:
-    width = actions.shape[-1]
-    if width == contract.full_action_dim and width != contract.valid_action_dim:
-        return "normalized_model"
-    return "policy_actions"
+def _git_head(path: Path) -> str | None:
+    try:
+        result = subprocess.run(
+            ["git", "rev-parse", "HEAD"],
+            cwd=path,
+            check=True,
+            capture_output=True,
+            text=True,
+        )
+        return result.stdout.strip()
+    except (OSError, subprocess.CalledProcessError):
+        return None
 
 
-def _arrays_for(actions: np.ndarray, result: dict, contract: ComparisonContract) -> dict[str, np.ndarray]:
-    """Record the deployable chunk, plus the model-width chunk when the engine returns it."""
-    domain = _domain_of(actions, contract)
-    arrays = {domain: actions[:, : contract.domain_width(domain)]}
-    normalized = result.get("normalized_actions") if isinstance(result, dict) else None
-    if normalized is not None:
-        value = np.asarray(normalized, dtype=np.float32)
-        if value.ndim == 2 and value.shape[1] == contract.full_action_dim and value.shape[0] >= contract.horizon:
-            arrays["normalized_model"] = value[: contract.horizon]
-    return arrays
+def _runtime_manifest() -> dict:
+    manifest = {
+        "python": platform.python_version(),
+        "platform": platform.platform(),
+        "numpy": np.__version__,
+        "torch": None,
+        "cuda_runtime": None,
+        "gpu": None,
+        "apxinf_py": None,
+        "repo_head": _git_head(Path(__file__).resolve().parents[1]),
+        "apxinf_submodule_head": _git_head(
+            Path(__file__).resolve().parents[1] / "apxinf"
+        ),
+    }
+    try:
+        import torch
+
+        manifest["torch"] = torch.__version__
+        manifest["cuda_runtime"] = torch.version.cuda
+        if torch.cuda.is_available():
+            free, total = torch.cuda.mem_get_info(0)
+            manifest["gpu"] = {
+                "name": torch.cuda.get_device_name(0),
+                "compute_capability": list(torch.cuda.get_device_capability(0)),
+                "memory_free_bytes": int(free),
+                "memory_total_bytes": int(total),
+            }
+    except Exception as error:  # noqa: BLE001 - torch is not required by the engine
+        manifest["torch_error"] = repr(error)
+    if manifest["gpu"] is None:
+        try:
+            result = subprocess.run(
+                [
+                    "nvidia-smi",
+                    "--query-gpu=name,compute_cap,memory.total,memory.free,driver_version",
+                    "--format=csv,noheader,nounits",
+                ],
+                check=True,
+                capture_output=True,
+                text=True,
+            )
+            manifest["gpu"] = {"nvidia_smi": result.stdout.strip()}
+        except (OSError, subprocess.CalledProcessError) as error:
+            manifest["gpu_error"] = repr(error)
+    try:
+        import apxinf_py
+
+        package_dir = Path(apxinf_py.__file__).resolve().parent
+        extensions = sorted(
+            [*package_dir.glob("apxinf_py*.so"), *package_dir.glob("apxinf_py*.pyd")]
+        )
+        extension = extensions[0] if extensions else None
+        manifest["apxinf_py"] = {
+            "version": importlib.metadata.version("apxinf-py"),
+            "module": apxinf_py.__file__,
+            "extension": str(extension) if extension is not None else None,
+            "extension_sha256": sha256_file(extension)
+            if extension is not None
+            else None,
+        }
+    except Exception as error:  # noqa: BLE001 - recorded, never guessed
+        manifest["apxinf_py_error"] = repr(error)
+    return manifest
 
 
 def cmd_run(args: argparse.Namespace) -> int:
-    precisions = [piece.strip() for piece in args.precisions.split(",") if piece.strip()]
-    if len(precisions) != 2:
-        print("run: --precisions needs exactly two labels, e.g. bf16,int8_dynamic", file=sys.stderr)
+    labels = [piece.strip() for piece in args.precisions.split(",") if piece.strip()]
+    if len(labels) != 2:
+        print("run: --precisions needs exactly two labels", file=sys.stderr)
         return EXIT_CONTRACT
-    contract = _contract_from(args, baseline=precisions[0], candidate=precisions[1])
-    out = Path(args.out)
     try:
-        observations = _load_observations(Path(args.observations), args.limit)
-        shape = (contract.horizon, contract.full_action_dim)
-        noise = _noise_bank(Path(args.noise) if args.noise else None, [n for n, _, _ in observations], shape, args.seed)
-    except (ValueError, OSError, KeyError) as error:
+        engine_labels = [engine_precision(label) for label in labels]
+    except ContractError as error:
         print(f"run: {error}", file=sys.stderr)
         return EXIT_CONTRACT
+    if labels[0] == labels[1] and args.repeatability_max_abs is None:
+        print(
+            "run: same-precision repeatability requires a predeclared "
+            "--repeatability-max-abs",
+            file=sys.stderr,
+        )
+        return EXIT_CONTRACT
+    if args.repeatability_max_abs is not None and args.repeatability_max_abs < 0:
+        print("run: --repeatability-max-abs must be non-negative", file=sys.stderr)
+        return EXIT_CONTRACT
 
-    generated_noise = None
-    if args.noise is None:
-        # A generated bank is an input asset: keep it beside the bundles, so the run
-        # can be replayed without regenerating noise and hoping the recipe is stable.
-        out.mkdir(parents=True, exist_ok=True)
-        generated_noise = out / "noise.npz"
-        temporary = generated_noise.with_name(generated_noise.name + ".tmp.npz")
-        np.savez_compressed(temporary, **noise)
-        os.replace(temporary, generated_noise)
-
-    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+    contract = _contract_from(args, baseline=labels[0], candidate=labels[1])
+    sample_ids = [
+        piece.strip() for piece in args.sample_ids.split(",") if piece.strip()
+    ]
     try:
-        from apxinf_robo.engine import load_policy
-    except Exception as error:  # noqa: BLE001 - the engine reports its own install hint
-        print(f"run: cannot import the engine: {error}", file=sys.stderr)
+        from apxinf_robo.cli.eval_libero import (
+            libero_convention,
+            load_pi05_libero_policy,
+        )
+
+        convention = libero_convention()
+        samples = load_paired_samples(
+            args.observations,
+            args.noise,
+            sample_ids,
+            image_keys=convention.image_keys,
+            state_key=convention.state_key,
+            prompt_key=convention.prompt_key,
+            state_dim=args.valid_action_dim,
+            horizon=contract.horizon,
+            model_action_dim=contract.full_action_dim,
+        )
+        assets = checkpoint_manifest(
+            args.model_dir,
+            checkpoint=args.checkpoint,
+            tokenizer_path=args.tokenizer,
+            norm_stats=args.norm_stats,
+            norm_key=args.norm_key,
+            horizon=contract.horizon,
+            model_action_dim=contract.full_action_dim,
+            valid_action_dim=contract.valid_action_dim,
+        )
+    except Exception as error:  # noqa: BLE001 - preflight is a contract failure
+        print(f"run: preflight failed: {error}", file=sys.stderr)
+        return EXIT_CONTRACT
+
+    tokenizer = assets["files"]["tokenizer"]["path"]
+    normalization = assets["files"]["normalization"]["path"]
+    checkpoint = assets["files"]["checkpoint"]["path"]
+    out = Path(args.out)
+    bundles: list[Path] = []
+    loaded_records: list[list[SampleRecord]] = []
+    try:
+        for role, label, engine_label in zip(
+            ("baseline", "candidate"), labels, engine_labels
+        ):
+            try:
+                policy = load_pi05_libero_policy(
+                    args.model_dir,
+                    precision=engine_label,
+                    model_type=args.model_type,
+                    device=args.device,
+                    action_dim=contract.valid_action_dim,
+                    image_keys=convention.image_keys,
+                    state_key=convention.state_key,
+                    prompt_key=convention.prompt_key,
+                    tokenizer_path=tokenizer,
+                    norm_stats=normalization,
+                    norm_key=args.norm_key,
+                    checkpoint=checkpoint,
+                    calibration=args.calibration,
+                    tactics=args.tactics,
+                    action_horizon=contract.horizon,
+                    num_views=args.num_views,
+                    num_flow_steps=args.num_flow_steps,
+                    flow_start_time=args.flow_start_time,
+                    discrete_state=False,
+                    seed=args.seed,
+                )
+            except Exception as error:  # noqa: BLE001
+                print(f"run: cannot load {label}: {error}", file=sys.stderr)
+                return EXIT_INFER
+            records = []
+            try:
+                validate_policy_metadata(
+                    dict(getattr(policy, "metadata", {})),
+                    report_label=label,
+                    contract=contract,
+                )
+                for sample in samples:
+                    supplied = sample.noise.copy()
+                    result = policy.infer(_payload(sample.observation), noise=supplied)
+                    arrays = arrays_from_result(result, contract)
+                    noise_echo = verify_noise_echo(result, supplied)
+                    records.append(
+                        SampleRecord(
+                            sample_id=sample.sample_id,
+                            precision=label,
+                            arrays=arrays,
+                            hashes={
+                                "observation": sample.observation_sha256,
+                                "noise": sample.noise_sha256,
+                                "noise_echo": noise_echo,
+                            },
+                        )
+                    )
+            except Exception as error:  # noqa: BLE001
+                print(f"run: inference failed at {label}: {error}", file=sys.stderr)
+                return EXIT_INFER
+            finally:
+                close = getattr(policy, "close", None)
+                if callable(close):
+                    close()
+            bundle = out / f"{role}_{label}.npz"
+            save_bundle(bundle, records)
+            bundles.append(bundle)
+            loaded_records.append(records)
+    except Exception as error:  # noqa: BLE001 - bundle/report plumbing failure
+        print(f"run: paired execution failed: {error}", file=sys.stderr)
         return EXIT_INFER
 
-    # Role-based names keep a same-precision repeatability run (bf16,bf16) from
-    # overwriting the first bundle with the second and "measuring" zero error.
-    bundles: list[Path] = []
-    for role, precision in zip(("baseline", "candidate"), precisions):
-        try:
-            policy = load_policy(args.model_dir, precision=precision)
-        except Exception as error:  # noqa: BLE001 - surfaced as a runner failure
-            print(f"run: cannot load {precision}: {error}", file=sys.stderr)
-            return EXIT_INFER
-        records = []
-        try:
-            for name, path, observation in observations:
-                sample_noise = noise[name]
-                # The engine may write into the array it is handed; keep the bank intact.
-                result = policy.infer(_payload(observation), noise=sample_noise.copy())
-                actions = np.asarray(result["actions"], dtype=np.float32)
-                records.append(
-                    SampleRecord(
-                        sample_id=name,
-                        precision=precision,
-                        arrays=_arrays_for(actions, result, contract),
-                        hashes={
-                            "observation": sha256_file(path),
-                            "noise": sha256_array(sample_noise),
-                        },
-                    )
-                )
-        except Exception as error:  # noqa: BLE001 - any inference fault is EXIT_INFER
-            print(f"run: inference failed at {precision}: {error}", file=sys.stderr)
-            return EXIT_INFER
-        finally:
-            close = getattr(policy, "close", None)
-            if callable(close):
-                close()
-        bundle = out / f"{role}_{precision}.npz"
-        save_bundle(bundle, records)
-        bundles.append(bundle)
-
     try:
-        report = compare_outputs(load_bundle(bundles[0]), load_bundle(bundles[1]), contract)
-    except (ContractError, ValueError, KeyError, OSError) as error:
-        print(f"run: {error}", file=sys.stderr)
+        report = compare_outputs(loaded_records[0], loaded_records[1], contract)
+        if labels[0] == labels[1]:
+            report["repeatability"] = repeatability_block(
+                loaded_records[0], loaded_records[1], contract
+            )
+    except ContractError as error:
+        print(f"run: comparison contract failed: {error}", file=sys.stderr)
         return EXIT_CONTRACT
-    assets = list(bundles) + ([generated_noise] if generated_noise else [])
-    report["environment"] = environment_manifest(assets)
+    report["pairing"] = {
+        "schema": "pi05_real_checkpoint_pairing_v1",
+        "sample_ids": sample_ids,
+        "samples": [
+            {
+                "sample_id": sample.sample_id,
+                "observation_path": str(sample.path.resolve()),
+                "observation_sha256": sample.observation_sha256,
+                "noise_sha256": sample.noise_sha256,
+                "noise_shape": list(sample.noise.shape),
+                "noise_dtype": str(sample.noise.dtype),
+            }
+            for sample in samples
+        ],
+        "report_precisions": labels,
+        "engine_precisions": engine_labels,
+        "checkpoint": assets,
+        "policy_options": {
+            "model_type": args.model_type,
+            "device": args.device,
+            "action_dim": contract.valid_action_dim,
+            "image_keys": list(convention.image_keys),
+            "state_key": convention.state_key,
+            "prompt_key": convention.prompt_key,
+            "tokenizer_path": tokenizer,
+            "norm_stats": normalization,
+            "norm_key": args.norm_key,
+            "checkpoint": checkpoint,
+            "calibration": args.calibration,
+            "tactics": args.tactics,
+            "action_horizon": contract.horizon,
+            "num_views": args.num_views,
+            "num_flow_steps": args.num_flow_steps,
+            "flow_start_time": args.flow_start_time,
+            "seed": args.seed,
+            "discrete_state": False,
+        },
+        "environment": _runtime_manifest(),
+    }
+    report["environment"] = environment_manifest(bundles)
     return _finish(report, args)
 
 
 def build_parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser = argparse.ArgumentParser(
+        description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
+    )
     sub = parser.add_subparsers(dest="command", required=True)
 
     def common(p: argparse.ArgumentParser) -> None:
-        p.add_argument("--out", required=True, help="output directory (or a .json file)")
+        p.add_argument("--out", required=True)
         p.add_argument("--horizon", type=int, default=50)
-        p.add_argument("--executed-prefix", type=int, default=5, help="R: actions the environment executes")
-        p.add_argument("--full-action-dim", type=int, default=32, help="model action width, padding included")
+        p.add_argument("--executed-prefix", type=int, default=5)
+        p.add_argument("--full-action-dim", type=int, default=32)
         p.add_argument("--valid-action-dim", type=int, default=7)
         p.add_argument("--gripper-dim", type=int, default=6)
         p.add_argument("--gripper-domain", default="policy_actions")
         p.add_argument("--max-prefix-mae", type=float, default=None)
         p.add_argument("--fail-on-gripper-flip", action="store_true")
-        p.add_argument("--gate-domain", default=None, choices=("normalized_model", "policy_actions", "env_step_actions"))
+        p.add_argument(
+            "--gate-domain",
+            default=None,
+            choices=("normalized_model", "policy_actions", "env_step_actions"),
+        )
 
     compare = sub.add_parser("compare", help="compare two exported .npz bundles")
     compare.add_argument("--baseline", required=True)
     compare.add_argument("--candidate", required=True)
-    compare.add_argument("--baseline-precision", default="bf16", help="label recorded in the report")
+    compare.add_argument("--baseline-precision", default="bf16")
     compare.add_argument("--candidate-precision", default="int8_dynamic")
     common(compare)
     compare.set_defaults(handler=cmd_compare)
 
-    run = sub.add_parser("run", help="paired inference over captured observations")
+    run = sub.add_parser("run", help="strict real-checkpoint paired inference")
     run.add_argument("--model-dir", required=True)
+    run.add_argument("--model-type", default="pi05")
+    run.add_argument("--device", default="cuda:0")
+    run.add_argument("--checkpoint", default=None)
+    run.add_argument("--calibration", default=None)
+    run.add_argument("--tactics", default=None)
     run.add_argument("--observations", required=True)
-    run.add_argument("--noise", default=None, help="npz of saved [H, 32] noise keyed by sample_id")
+    run.add_argument("--sample-ids", required=True)
+    run.add_argument("--noise", required=True)
+    run.add_argument("--tokenizer", default=None)
+    run.add_argument("--norm-stats", default=None)
+    run.add_argument("--norm-key", default="actions")
     run.add_argument("--precisions", default="bf16,int8_dynamic")
-    run.add_argument("--seed", type=int, default=0, help="seed used when --noise is omitted")
-    run.add_argument("--limit", type=int, default=None)
+    run.add_argument("--num-views", type=int, default=2)
+    run.add_argument("--num-flow-steps", type=int, default=None)
+    run.add_argument("--flow-start-time", type=float, default=None)
+    run.add_argument("--seed", type=int, default=0)
+    run.add_argument("--repeatability-max-abs", type=float, default=None)
     common(run)
     run.set_defaults(handler=cmd_run)
     return parser

@@ -55,7 +55,7 @@ import pathlib
 import sys
 import time
 import traceback
-from typing import Optional, Protocol, Tuple
+from typing import Protocol
 
 import numpy as np
 
@@ -69,6 +69,8 @@ from ..envs.libero import (
 from ..precision_compare import sha256_array
 from ._engine_options import explicit_flags, refusal
 from .capture_libero import write_observation_npz
+
+LOGGER = logging.getLogger(__name__)
 
 # --- rollout protocol constants (OpenPI's public PI0.5 LIBERO configuration) ---
 LIBERO_ACTION_DIM = 7
@@ -119,7 +121,9 @@ class ObservationRecorder:
         self.every = max(1, every)
         self.max_per_episode = max_per_episode
         self.max_total = max_total
-        self.noise_bank_path = pathlib.Path(noise_bank) if noise_bank is not None else None
+        self.noise_bank_path = (
+            pathlib.Path(noise_bank) if noise_bank is not None else None
+        )
         self.noise_shape = noise_shape
         self.seed = seed
         self.total = (
@@ -131,7 +135,9 @@ class ObservationRecorder:
         self._in_episode = 0
         self._noise: dict[str, np.ndarray] = {}
 
-    def record(self, *, images, state, prompt, suite, task_id, trial_id, replan, action_step):
+    def record(
+        self, *, images, state, prompt, suite, task_id, trial_id, replan, action_step
+    ):
         """Write one frame when the stride and caps allow it; return its noise or None."""
         key = (suite, task_id, trial_id)
         if key != self._episode:
@@ -155,10 +161,14 @@ class ObservationRecorder:
         )
         noise = None
         if self.noise_bank_path is not None and self.noise_shape is not None:
-            noise = np.random.default_rng([self.seed, task_id, trial_id, replan]).standard_normal(
-                self.noise_shape
-            ).astype(np.float32)
-            self._noise[sample_id] = noise
+            noise = (
+                np.random.default_rng([self.seed, task_id, trial_id, replan])
+                .standard_normal(self.noise_shape)
+                .astype(np.float32)
+            )
+            if noise.shape != tuple(self.noise_shape) or not np.isfinite(noise).all():
+                raise ValueError("generated noise failed shape/finite validation")
+            self._noise[sample_id] = np.ascontiguousarray(noise, dtype=np.float32)
         entry = {
             "sample_id": sample_id,
             "suite": suite,
@@ -190,7 +200,9 @@ class ObservationRecorder:
                 for key in existing.files:
                     bank.setdefault(key, np.array(existing[key]))
         self.noise_bank_path.parent.mkdir(parents=True, exist_ok=True)
-        temporary = self.noise_bank_path.with_name(self.noise_bank_path.name + ".tmp.npz")
+        temporary = self.noise_bank_path.with_name(
+            self.noise_bank_path.name + ".tmp.npz"
+        )
         np.savez_compressed(temporary, **bank)
         os.replace(temporary, self.noise_bank_path)
 
@@ -218,7 +230,7 @@ ALL_SUITES = (
     "libero_goal",
 )
 
-LedgerKey = Tuple[str, int, int]  # (suite, task_id, trial_id)
+LedgerKey = tuple[str, int, int]  # (suite, task_id, trial_id)
 
 
 @functools.lru_cache(maxsize=1)
@@ -244,24 +256,41 @@ def libero_convention():
 #: instead of dropping them. ``--warm-start`` is here because it feeds the model noise,
 #: which the S600 runtime samples for itself.
 _APXINF_ONLY = (
-    "model_type", "checkpoint", "device", "calibration", "tactics", "tokenizer",
-    "norm_stats", "norm_key", "num_views", "num_flow_steps", "flow_start_time",
-    "action_horizon", "model_seed", "warm_start",
+    "model_type",
+    "checkpoint",
+    "device",
+    "calibration",
+    "tactics",
+    "tokenizer",
+    "norm_stats",
+    "norm_key",
+    "num_views",
+    "num_flow_steps",
+    "flow_start_time",
+    "action_horizon",
+    "model_seed",
+    "warm_start",
 )
 
 #: Metadata that identifies a contract-pinned engine, recorded in the run identity.
 _CONTRACT_IDENTITY = (
-    "engine", "runtime", "sdk_version", "model_type", "contract_id", "contract_sha256",
+    "engine",
+    "runtime",
+    "sdk_version",
+    "model_type",
+    "contract_id",
+    "contract_sha256",
     # The contract hash covers the model files, not the code that drives them: a rebuilt
     # worker or a newer apx_drobotics must not resume an older ledger.
-    "worker_sha256", "apx_drobotics_version",
+    "worker_sha256",
+    "apx_drobotics_version",
     # Without it ``contract_sha256`` only implies matching file sizes (see the docstring
     # of ``run_identity``), so an audited run and an unaudited one must not share a ledger.
     "hashes_verified",
 )
 
 
-def run_identity(args: argparse.Namespace, metadata: Optional[dict] = None) -> dict:
+def run_identity(args: argparse.Namespace, metadata: dict | None = None) -> dict:
     """What a ledger row's result depends on, beyond precision.
 
     A resumed evaluation must not mix rows produced by different settings into
@@ -298,11 +327,13 @@ def _check_identity(item: dict, identity: dict, line_number: int) -> None:
         return
     if recorded != identity:
         changed = sorted(
-            key for key in set(recorded) | set(identity)
+            key
+            for key in set(recorded) | set(identity)
             if recorded.get(key) != identity.get(key)
         )
         details = ", ".join(
-            f"{key}: ledger {recorded.get(key)!r}, now {identity.get(key)!r}" for key in changed
+            f"{key}: ledger {recorded.get(key)!r}, now {identity.get(key)!r}"
+            for key in changed
         )
         raise ValueError(
             f"ledger line {line_number} was written by a different run ({details}); "
@@ -311,7 +342,7 @@ def _check_identity(item: dict, identity: dict, line_number: int) -> None:
 
 
 def completed_runs(
-    path: pathlib.Path, precision: str, identity: Optional[dict] = None
+    path: pathlib.Path, precision: str, identity: dict | None = None
 ) -> dict[LedgerKey, dict]:
     """Load the ``status == "completed"`` rows from a resumable ledger.
 
@@ -362,7 +393,7 @@ def write_summary(
     expected_keys: set[LedgerKey],
     precision: str,
     transport: str,
-    identity: Optional[dict] = None,
+    identity: dict | None = None,
 ) -> None:
     """Write the aggregate summary, grouped per-suite then per-task."""
     per_suite: dict[str, dict] = {}
@@ -370,9 +401,7 @@ def write_summary(
         per_task = {}
         for task_id in sorted({t for (s, t, _) in expected_keys if s == suite}):
             rows = [
-                row
-                for (s, t, _), row in ledger.items()
-                if s == suite and t == task_id
+                row for (s, t, _), row in ledger.items() if s == suite and t == task_id
             ]
             successes = sum(bool(row["success"]) for row in rows)
             per_task[str(task_id)] = {
@@ -385,9 +414,7 @@ def write_summary(
         per_suite[suite] = {
             "completed": len(suite_rows),
             "successes": suite_successes,
-            "success_rate": (
-                suite_successes / len(suite_rows) if suite_rows else None
-            ),
+            "success_rate": (suite_successes / len(suite_rows) if suite_rows else None),
             "per_task": per_task,
         }
     rows = list(ledger.values())
@@ -480,13 +507,12 @@ class Backend(Protocol):
         wrist: np.ndarray,
         state: np.ndarray,
         prompt: str,
-        noise: Optional[np.ndarray] = None,
-    ) -> Tuple[np.ndarray, Optional[np.ndarray], dict]:
+        noise: np.ndarray | None = None,
+    ) -> tuple[np.ndarray, np.ndarray | None, dict]:
         """Return ``(actions, normalized_actions, timing)``."""
         ...
 
-    def close(self) -> None:
-        ...
+    def close(self) -> None: ...
 
 
 def _observation(base, wrist, state, prompt) -> dict:
@@ -525,6 +551,63 @@ def _assert_server_speaks_the_same_dialect(metadata) -> None:
         )
 
 
+def load_pi05_libero_policy(
+    model_dir,
+    *,
+    precision: str,
+    model_type: str = "pi05",
+    device: str = "cuda:0",
+    action_dim: int = LIBERO_ACTION_DIM,
+    image_keys=None,
+    state_key=None,
+    prompt_key=None,
+    tokenizer_path=None,
+    norm_stats=None,
+    norm_key: str = "actions",
+    checkpoint=None,
+    calibration=None,
+    tactics=None,
+    action_horizon: int = 50,
+    num_views: int = 2,
+    num_flow_steps=None,
+    flow_start_time=None,
+    discrete_state: bool = False,
+    seed: int = 0,
+):
+    """Load PI0.5 with the same LIBERO wire and processor contract as eval-libero."""
+    from ..engine import load_policy
+
+    convention = libero_convention()
+    optional = {
+        "checkpoint": checkpoint,
+        "calibration": calibration,
+        "tactics": tactics,
+        "tokenizer_path": tokenizer_path,
+        "norm_stats": norm_stats,
+        "num_flow_steps": num_flow_steps,
+        "flow_start_time": flow_start_time,
+    }
+    return load_policy(
+        model_dir,
+        model_type=model_type,
+        device=device,
+        precision=precision,
+        action_dim=action_dim,
+        image_keys=tuple(image_keys)
+        if image_keys is not None
+        else convention.image_keys,
+        state_key=state_key if state_key is not None else convention.state_key,
+        prompt_key=prompt_key if prompt_key is not None else convention.prompt_key,
+        norm_key=norm_key,
+        action_horizon=action_horizon,
+        num_views=num_views,
+        discrete_state=discrete_state,
+        seed=seed,
+        metadata={"precision": precision, "policy": "libero", "model_type": model_type},
+        **{name: value for name, value in optional.items() if value is not None},
+    )
+
+
 class WebsocketBackend:
     """Reach an OpenPI-compatible server through the unmodified ``openpi_client``."""
 
@@ -550,7 +633,7 @@ class WebsocketBackend:
         if connection is not None and hasattr(connection, "ping_timeout"):
             connection.ping_timeout = None
         else:
-            logging.warning(
+            LOGGER.warning(
                 "openpi_client no longer exposes _ws.ping_timeout; a LIBERO reset that "
                 "blocks this process for over 20 s may drop the connection"
             )
@@ -570,7 +653,7 @@ class WebsocketBackend:
 
     def infer(
         self, base, wrist, state, prompt, noise=None
-    ) -> Tuple[np.ndarray, Optional[np.ndarray], dict]:
+    ) -> tuple[np.ndarray, np.ndarray | None, dict]:
         if noise is not None:
             raise RuntimeError("warm-start noise requires --backend in-process")
         response = self._client.infer(_observation(base, wrist, state, prompt))
@@ -586,12 +669,17 @@ class WebsocketBackend:
         model_ms = float(policy_timing.get("infer_ms", 0.0))
         server_total_ms = float(policy_timing.get("policy_ms", model_ms))
         server_compute_ms = float(server_timing.get("infer_ms", server_total_ms))
-        return actions, None, {
-            "model_seconds": model_ms / 1000.0,
-            # Server compute the client can see beyond the pure model = the
-            # server-side processor pipeline (event-loop wall clock minus model).
-            "server_processor_seconds": max(0.0, server_compute_ms - model_ms) / 1000.0,
-        }
+        return (
+            actions,
+            None,
+            {
+                "model_seconds": model_ms / 1000.0,
+                # Server compute the client can see beyond the pure model = the
+                # server-side processor pipeline (event-loop wall clock minus model).
+                "server_processor_seconds": max(0.0, server_compute_ms - model_ms)
+                / 1000.0,
+            },
+        )
 
     def close(self) -> None:
         connection = getattr(self._client, "_ws", None)
@@ -635,45 +723,70 @@ class InProcessBackend:
 
         self.model_type = args.model_type or _read_model_type(args.model_dir)
         if self.model_type == "qwen_drive":
-            raise ValueError("Qwen-Drive is a driving planner, not a LIBERO robot policy")
+            raise ValueError(
+                "Qwen-Drive is a driving planner, not a LIBERO robot policy"
+            )
 
-        options = {
-            "checkpoint": args.checkpoint,
-            "calibration": args.calibration,
-            "tactics": args.tactics,
-            "tokenizer_path": args.tokenizer,
-            "norm_stats": args.norm_stats,
-            "norm_key": args.norm_key,
-            "action_horizon": args.action_horizon,
-            "num_views": args.num_views,
-            "num_flow_steps": args.num_flow_steps,
-            "flow_start_time": args.flow_start_time,
-            "discrete_state": args.discrete_state,
-            "seed": args.model_seed if args.model_seed is not None else args.seed,
-        }
-        convention = libero_convention()
-        self._policy = load_policy(
-            args.model_dir,
-            model_type=args.model_type,
-            device=args.device,
-            precision=args.precision,
-            action_dim=(args.action_dim or None),
-            # LIBERO's wire keys, read from the ``franka_libero`` preset rather
-            # than restated: the policy layer holds no dataset's convention as a
-            # default, and this evaluator should not become a second source of
-            # truth for what "LIBERO keys" means.
-            image_keys=convention.image_keys,
-            state_key=convention.state_key,
-            prompt_key=convention.prompt_key,
-            metadata={"precision": args.precision, "policy": "libero", "model_type": self.model_type},
-            **{name: value for name, value in options.items() if value is not None},
-        )
+        if self.model_type == "pi05":
+            self._policy = load_pi05_libero_policy(
+                args.model_dir,
+                precision=args.precision,
+                model_type=self.model_type,
+                device=args.device,
+                action_dim=args.action_dim,
+                tokenizer_path=args.tokenizer,
+                norm_stats=args.norm_stats,
+                norm_key=args.norm_key,
+                checkpoint=args.checkpoint,
+                calibration=args.calibration,
+                tactics=args.tactics,
+                action_horizon=args.action_horizon,
+                num_views=args.num_views,
+                num_flow_steps=args.num_flow_steps,
+                flow_start_time=args.flow_start_time,
+                discrete_state=bool(args.discrete_state),
+                seed=args.model_seed if args.model_seed is not None else args.seed,
+            )
+        else:
+            options = {
+                "checkpoint": args.checkpoint,
+                "calibration": args.calibration,
+                "tactics": args.tactics,
+                "tokenizer_path": args.tokenizer,
+                "norm_stats": args.norm_stats,
+                "norm_key": args.norm_key,
+                "action_horizon": args.action_horizon,
+                "num_views": args.num_views,
+                "num_flow_steps": args.num_flow_steps,
+                "flow_start_time": args.flow_start_time,
+                "discrete_state": args.discrete_state,
+                "seed": args.model_seed if args.model_seed is not None else args.seed,
+            }
+            convention = libero_convention()
+            self._policy = load_policy(
+                args.model_dir,
+                model_type=args.model_type,
+                device=args.device,
+                precision=args.precision,
+                action_dim=(args.action_dim or None),
+                image_keys=convention.image_keys,
+                state_key=convention.state_key,
+                prompt_key=convention.prompt_key,
+                metadata={
+                    "precision": args.precision,
+                    "policy": "libero",
+                    "model_type": self.model_type,
+                },
+                **{name: value for name, value in options.items() if value is not None},
+            )
         self.metadata = dict(getattr(self._policy, "metadata", {}))
 
     def infer(
         self, base, wrist, state, prompt, noise=None
-    ) -> Tuple[np.ndarray, Optional[np.ndarray], dict]:
-        result = self._policy.infer(_observation(base, wrist, state, prompt), noise=noise)
+    ) -> tuple[np.ndarray, np.ndarray | None, dict]:
+        result = self._policy.infer(
+            _observation(base, wrist, state, prompt), noise=noise
+        )
         actions = np.asarray(result["actions"], dtype=np.float32)
         normalized = result.get("normalized_actions")
         if normalized is not None:
@@ -681,10 +794,14 @@ class InProcessBackend:
         timing = result.get("timing", {}) or {}
         model_ms = float(timing.get("model_ms", 0.0))
         total_ms = float(timing.get("total_ms", model_ms))
-        return actions, normalized, {
-            "model_seconds": model_ms / 1000.0,
-            "server_processor_seconds": max(0.0, total_ms - model_ms) / 1000.0,
-        }
+        return (
+            actions,
+            normalized,
+            {
+                "model_seconds": model_ms / 1000.0,
+                "server_processor_seconds": max(0.0, total_ms - model_ms) / 1000.0,
+            },
+        )
 
     def close(self) -> None:
         close = getattr(self._policy, "close", None)
@@ -734,8 +851,11 @@ def run_episode(
     if trace_path is not None:
         trace = {
             "schema": "apxinf.libero-rollout-trace.v1",
-            "suite": suite, "task_id": task_id, "trial_id": trial_id,
-            "seed": seed, "prompt": prompt,
+            "suite": suite,
+            "task_id": task_id,
+            "trial_id": trial_id,
+            "seed": seed,
+            "prompt": prompt,
             "initial_state": np.asarray(initial_state).tolist(),
             "initial_state_sha256": digest(initial_state),
             "settled_observation": {
@@ -745,9 +865,11 @@ def run_episode(
                 "eef_quat": np.asarray(observation["robot0_eef_quat"]).tolist(),
                 "gripper_qpos": np.asarray(observation["robot0_gripper_qpos"]).tolist(),
             },
-            "wait_steps": WAIT_STEPS, "settle_gripper": settle_gripper,
+            "wait_steps": WAIT_STEPS,
+            "settle_gripper": settle_gripper,
             "replan_steps": replan_steps,
-            "inferences": [], "executed_actions": [],
+            "inferences": [],
+            "executed_actions": [],
         }
 
     action_plan: collections.deque[np.ndarray] = collections.deque()
@@ -788,9 +910,13 @@ def run_episode(
                 shift = np.empty_like(previous_normalized_chunk)
                 replan = min(replan_steps, shift.shape[0])
                 if replan < shift.shape[0]:
-                    shift[: shift.shape[0] - replan] = previous_normalized_chunk[replan:]
+                    shift[: shift.shape[0] - replan] = previous_normalized_chunk[
+                        replan:
+                    ]
                 shift[shift.shape[0] - replan :] = previous_normalized_chunk[-1]
-                epsilon = rng.standard_normal(previous_normalized_chunk.shape).astype(np.float32)
+                epsilon = rng.standard_normal(previous_normalized_chunk.shape).astype(
+                    np.float32
+                )
                 noise = np.ascontiguousarray(
                     warm_start_alpha * shift + (1.0 - warm_start_alpha) * epsilon,
                     dtype=np.float32,
@@ -845,7 +971,9 @@ def run_episode(
                         f"expected normalized actions [H, D], got {normalized_actions.shape}"
                     )
                 if not np.isfinite(normalized_actions).all():
-                    raise FloatingPointError("backend returned non-finite normalized actions")
+                    raise FloatingPointError(
+                        "backend returned non-finite normalized actions"
+                    )
                 previous_normalized_chunk = np.ascontiguousarray(
                     normalized_actions, dtype=np.float32
                 )
@@ -860,17 +988,23 @@ def run_episode(
             if first_action_checksum is None:
                 first_action_checksum = float(np.abs(actions).sum())
             if trace is not None:
-                trace["inferences"].append({
-                    "at_action_step": action_steps,
-                    "base_sha256": digest(images[0]),
-                    "wrist_sha256": digest(images[1]),
-                    "state": np.asarray(state).tolist() if not isinstance(state, dict) else
-                        {key: np.asarray(value).tolist() for key, value in state.items()},
-                    "actions": actions.tolist(),
-                    "model_seconds": segment_model,
-                    "server_processor_seconds": segment_processor,
-                    "round_trip_seconds": round_trip_seconds,
-                })
+                trace["inferences"].append(
+                    {
+                        "at_action_step": action_steps,
+                        "base_sha256": digest(images[0]),
+                        "wrist_sha256": digest(images[1]),
+                        "state": np.asarray(state).tolist()
+                        if not isinstance(state, dict)
+                        else {
+                            key: np.asarray(value).tolist()
+                            for key, value in state.items()
+                        },
+                        "actions": actions.tolist(),
+                        "model_seconds": segment_model,
+                        "server_processor_seconds": segment_processor,
+                        "round_trip_seconds": round_trip_seconds,
+                    }
+                )
             action_plan.extend(actions[:replan_steps])
             replans += 1
 
@@ -921,6 +1055,19 @@ def run_episode(
 # --- argument parsing + suite/task resolution ---------------------------------
 
 
+def _dump_noise_shape(metadata) -> tuple[int, int]:
+    """Resolve the model latent shape, never the deployable action width."""
+    horizon = metadata.get("action_horizon")
+    dim = metadata.get("model_action_dim")
+    if not horizon or not dim:
+        raise ValueError(
+            "--dump-noise-bank requires backend metadata action_horizon and "
+            "model_action_dim; action_dim is the deployable width, not the "
+            "model latent width"
+        )
+    return int(horizon), int(dim)
+
+
 def build_parser() -> argparse.ArgumentParser:
     from ..engines import ENGINES
 
@@ -930,13 +1077,18 @@ def build_parser() -> argparse.ArgumentParser:
         formatter_class=argparse.RawDescriptionHelpFormatter,
     )
     parser.add_argument(
-        "--backend", choices=("websocket", "in-process"), required=True,
+        "--backend",
+        choices=("websocket", "in-process"),
+        required=True,
         help="reach the model through a running server, or build it in-process",
     )
-    parser.add_argument("--precision", choices=("fp8", "bf16", "int8", "w8"), required=True)
+    parser.add_argument(
+        "--precision", choices=("fp8", "bf16", "int8", "w8"), required=True
+    )
     parser.add_argument("--suite", default="libero_10", choices=(*ALL_SUITES, "all"))
     parser.add_argument(
-        "--tasks", default="all",
+        "--tasks",
+        default="all",
         help="'all' (default) or a comma list of task ids, applied within each selected suite",
     )
     parser.add_argument("--trials-per-task", type=int, default=10)
@@ -961,24 +1113,33 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument("--max-attempts", type=int, default=3)
     parser.add_argument(
-        "--dump-observations", type=pathlib.Path, default=None,
+        "--dump-observations",
+        type=pathlib.Path,
+        default=None,
         help="also save mid-rollout frames (default: off); they use the same NPZ field "
-             "names as capture-libero, so one reader serves both",
+        "names as capture-libero, so one reader serves both",
     )
-    parser.add_argument("--dump-skip", type=int, default=2, help="replans skipped per episode")
-    parser.add_argument("--dump-every", type=int, default=1, help="save every Nth replan after the skip")
+    parser.add_argument(
+        "--dump-skip", type=int, default=2, help="replans skipped per episode"
+    )
+    parser.add_argument(
+        "--dump-every", type=int, default=1, help="save every Nth replan after the skip"
+    )
     parser.add_argument("--dump-max-per-episode", type=int, default=5)
     parser.add_argument("--dump-max-total", type=int, default=50)
     parser.add_argument(
-        "--dump-noise-bank", type=pathlib.Path, default=None,
+        "--dump-noise-bank",
+        type=pathlib.Path,
+        default=None,
         help="drive dumped chunks with [horizon, dim] noise derived from "
-             "(seed, task, trial, replan) and save it; such a run is not numerically "
-             "comparable to one without this flag",
+        "(seed, task, trial, replan) and save it; such a run is not numerically "
+        "comparable to one without this flag",
     )
     parser.add_argument("--results-jsonl", required=True, type=pathlib.Path)
     parser.add_argument("--summary-json", required=True, type=pathlib.Path)
     parser.add_argument(
-        "--trace-dir", type=pathlib.Path,
+        "--trace-dir",
+        type=pathlib.Path,
         help="save initial state, observation hashes, each predicted chunk, executed actions and timings",
     )
 
@@ -988,28 +1149,41 @@ def build_parser() -> argparse.ArgumentParser:
 
     in_process = parser.add_argument_group("in-process backend")
     in_process.add_argument(
-        "--engine", choices=ENGINES, default="apxinf",
+        "--engine",
+        choices=ENGINES,
+        default="apxinf",
         help="what runs the model in this process; drobotics needs an S600 board. With "
         "--backend websocket the server decides.",
     )
     in_process.add_argument(
-        "--model-dir", type=pathlib.Path,
+        "--model-dir",
+        type=pathlib.Path,
         help="checkpoint directory; for --engine drobotics, the SDK's oellm_runtime_s600 directory",
     )
-    in_process.add_argument("--model-type", default=None, help="override config.json model type")
+    in_process.add_argument(
+        "--model-type", default=None, help="override config.json model type"
+    )
     in_process.add_argument("--checkpoint", type=pathlib.Path)
-    in_process.add_argument("--device", default=None, help="ApxInf only (default: cuda:0)")
+    in_process.add_argument(
+        "--device", default=None, help="ApxInf only (default: cuda:0)"
+    )
     in_process.add_argument("--calibration", type=pathlib.Path)
     in_process.add_argument("--tactics", type=pathlib.Path, help=argparse.SUPPRESS)
-    in_process.add_argument("--tokenizer", type=pathlib.Path,
-                            help="text tokenizer override; PI0-FAST also needs APXINF_FAST_TOKENIZER")
     in_process.add_argument(
-        "--norm-stats", type=pathlib.Path,
+        "--tokenizer",
+        type=pathlib.Path,
+        help="text tokenizer override; PI0-FAST also needs APXINF_FAST_TOKENIZER",
+    )
+    in_process.add_argument(
+        "--norm-stats",
+        type=pathlib.Path,
         help="explicit OpenPI-style norm_stats.json; overrides checkpoint normalization",
     )
     in_process.add_argument("--norm-key")
     in_process.add_argument(
-        "--action-dim", type=int, default=None,
+        "--action-dim",
+        type=int,
+        default=None,
         help="deployable action width (default: 7); 0 keeps the full vector",
     )
     in_process.add_argument(
@@ -1066,8 +1240,10 @@ def parse_args(argv=None) -> argparse.Namespace:
     args = parser.parse_args(argv)
     if args.engine == "drobotics":
         if args.backend != "in-process":
-            parser.error("--engine drobotics applies to --backend in-process; "
-                         "with --backend websocket the server decides")
+            parser.error(
+                "--engine drobotics applies to --backend in-process; "
+                "with --backend websocket the server decides"
+            )
         if args.precision != "w8":
             parser.error("--engine drobotics requires --precision w8")
         used = explicit_flags(args, _APXINF_ONLY)
@@ -1194,21 +1370,13 @@ def main(argv=None) -> None:
     recorder: ObservationRecorder | None = None
     try:
         if args.warm_start and backend.model_type != "pi05":
-            raise ValueError("--warm-start is currently defined for PI0.5 flow policies only")
+            raise ValueError(
+                "--warm-start is currently defined for PI0.5 flow policies only"
+            )
         if args.dump_observations is not None:
             noise_shape = None
             if args.dump_noise_bank is not None:
-                horizon = backend.metadata.get("action_horizon")
-                dim = backend.metadata.get("action_dim")
-                if horizon and dim:
-                    noise_shape = (int(horizon), int(dim))
-                else:
-                    print(
-                        "--dump-noise-bank ignored: the backend publishes no "
-                        "action_horizon/action_dim",
-                        file=sys.stderr,
-                        flush=True,
-                    )
+                noise_shape = _dump_noise_shape(backend.metadata)
             recorder = ObservationRecorder(
                 args.dump_observations,
                 skip=args.dump_skip,
@@ -1227,7 +1395,12 @@ def main(argv=None) -> None:
                 f"ledger contains runs outside requested scope: {sorted(unexpected)}"
             )
         write_summary(
-            args.summary_json, ledger, expected_keys, args.precision, transport, identity
+            args.summary_json,
+            ledger,
+            expected_keys,
+            args.precision,
+            transport,
+            identity,
         )
         print(f"backend={args.backend} metadata={backend.metadata}", flush=True)
         for name, suite in suites.items():
@@ -1264,8 +1437,13 @@ def main(argv=None) -> None:
                                     args.replan_steps,
                                     args.settle_gripper,
                                     args.max_steps,
-                                    (args.trace_dir / name / f"task-{task_id}-trial-{trial_id}-attempt-{attempt}.json"
-                                     if args.trace_dir is not None else None),
+                                    (
+                                        args.trace_dir
+                                        / name
+                                        / f"task-{task_id}-trial-{trial_id}-attempt-{attempt}.json"
+                                        if args.trace_dir is not None
+                                        else None
+                                    ),
                                     recorder=recorder,
                                 )
                                 record["attempt"] = attempt
@@ -1274,8 +1452,12 @@ def main(argv=None) -> None:
                                 append_record(args.results_jsonl, record)
                                 ledger[(name, task_id, trial_id)] = record
                                 write_summary(
-                                    args.summary_json, ledger, expected_keys,
-                                    args.precision, transport, identity,
+                                    args.summary_json,
+                                    ledger,
+                                    expected_keys,
+                                    args.precision,
+                                    transport,
+                                    identity,
                                 )
                                 print(
                                     f"{name} task={task_id} trial={trial_id} "

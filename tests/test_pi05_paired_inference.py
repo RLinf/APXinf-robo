@@ -1,0 +1,473 @@
+"""CPU contract tests for real-checkpoint PI0.5 pairing.
+
+The policy loader and policy object are fakes here. These tests verify argument
+routing, fail-closed asset checks, exact sample/noise identity and report shape;
+they do not claim real-checkpoint or CUDA execution.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import importlib.util
+import json
+import sys
+from pathlib import Path
+
+import numpy as np
+import pytest
+
+from apxinf_robo.cli import eval_libero
+from apxinf_robo.precision_compare import (
+    ComparisonContract,
+    ContractError,
+    SampleRecord,
+    arrays_from_result,
+    checkpoint_manifest,
+    compare_outputs,
+    engine_precision,
+    load_paired_samples,
+    repeatability_block,
+    validate_noise,
+    verify_noise_echo,
+)
+
+
+def contract() -> ComparisonContract:
+    return ComparisonContract()
+
+
+def _write_assets(root: Path) -> tuple[Path, Path, Path, Path]:
+    model = root / "model"
+    model.mkdir()
+    config = {
+        "type": "pi05",
+        "chunk_size": 50,
+        "max_action_dim": 32,
+        "output_features": {"action": {"shape": [7]}},
+    }
+    (model / "config.json").write_text(json.dumps(config), encoding="utf-8")
+    (model / "model.safetensors").write_bytes(b"tiny-checkpoint")
+    tokenizer = model / "tokenizer.model"
+    tokenizer.write_bytes(b"tiny-tokenizer")
+    stats = model / "norm_stats.json"
+    stats.write_text(
+        json.dumps(
+            {
+                "norm_stats": {
+                    "actions": {
+                        "q01": [-1.0] * 7,
+                        "q99": [1.0] * 7,
+                        "mean": [0.0] * 7,
+                        "std": [1.0] * 7,
+                    }
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+    return model, model / "model.safetensors", tokenizer, stats
+
+
+def _write_pair(root: Path) -> tuple[Path, Path]:
+    observations = root / "observations"
+    observations.mkdir(parents=True)
+    noise = {}
+    for index, sample_id in enumerate(("s0", "s1", "s2")):
+        np.savez(
+            observations / f"{sample_id}.npz",
+            **{
+                "observation/image": np.full((8, 8, 3), index, dtype=np.uint8),
+                "observation/wrist_image": np.full(
+                    (8, 8, 3), index + 1, dtype=np.uint8
+                ),
+                "observation/state": np.arange(7, dtype=np.float32),
+                "prompt": np.asarray("pick up the bowl"),
+            },
+        )
+        noise[sample_id] = np.full((50, 32), index + 1, dtype=np.float32)
+    bank = root / "noise.npz"
+    np.savez(bank, **noise)
+    return observations, bank
+
+
+def _load_pair(root: Path):
+    observations, bank = _write_pair(root)
+    return load_paired_samples(
+        observations,
+        bank,
+        ["s0", "s1", "s2"],
+        image_keys=("observation/image", "observation/wrist_image"),
+        state_key="observation/state",
+        prompt_key="prompt",
+        state_dim=7,
+        horizon=50,
+        model_action_dim=32,
+    )
+
+
+def test_precision_aliases() -> None:
+    assert engine_precision("bf16") == "bf16"
+    assert engine_precision("int8_dynamic") == "int8"
+    assert engine_precision("fp8_static") == "fp8"
+    with pytest.raises(ContractError, match="unsupported precision"):
+        engine_precision("int8_dynamic_wrong")
+
+
+def test_libero_observation_contract(tmp_path: Path) -> None:
+    samples = _load_pair(tmp_path)
+    assert [sample.sample_id for sample in samples] == ["s0", "s1", "s2"]
+    assert set(samples[0].observation) == {
+        "observation/image",
+        "observation/wrist_image",
+        "observation/state",
+        "prompt",
+    }
+
+
+def test_checkpoint_loading_arguments(tmp_path: Path, monkeypatch) -> None:
+    model, checkpoint, tokenizer, stats = _write_assets(tmp_path)
+    captured = {}
+
+    def fake_load(model_dir, **kwargs):
+        captured.update(model_dir=model_dir, **kwargs)
+        return object()
+
+    monkeypatch.setattr("apxinf_robo.engine.load_policy", fake_load)
+    eval_libero.load_pi05_libero_policy(
+        model,
+        precision="int8",
+        tokenizer_path=tokenizer,
+        norm_stats=stats,
+        checkpoint=checkpoint,
+        seed=11,
+    )
+    assert captured["precision"] == "int8"
+    assert captured["action_dim"] == 7
+    assert captured["action_horizon"] == 50
+    assert captured["num_views"] == 2
+    assert captured["image_keys"] == (
+        "observation/image",
+        "observation/wrist_image",
+    )
+    assert captured["state_key"] == "observation/state"
+    assert captured["prompt_key"] == "prompt"
+    assert captured["tokenizer_path"] == tokenizer
+    assert captured["norm_stats"] == stats
+    assert captured["seed"] == 11
+    assert "calibration" not in captured
+    assert "tactics" not in captured
+    assert "num_flow_steps" not in captured
+    assert "flow_start_time" not in captured
+
+
+def test_normalization_fail_closed(tmp_path: Path) -> None:
+    pytest.importorskip("apxinf.checkpoints")
+    model, _, _, stats = _write_assets(tmp_path)
+    stats.unlink()
+    with pytest.raises(ContractError, match="identity passthrough"):
+        checkpoint_manifest(model)
+
+
+def test_tokenizer_identity(tmp_path: Path) -> None:
+    pytest.importorskip("apxinf.checkpoints")
+    model, _, tokenizer, _ = _write_assets(tmp_path)
+    manifest = checkpoint_manifest(model)
+    assert manifest["files"]["tokenizer"]["path"] == str(tokenizer.resolve())
+    assert (
+        manifest["files"]["tokenizer"]["sha256"]
+        == hashlib.sha256(tokenizer.read_bytes()).hexdigest()
+    )
+
+
+def test_noise_shape(tmp_path: Path) -> None:
+    with pytest.raises(ContractError, match="noise shape"):
+        validate_noise(
+            np.zeros((50, 7), dtype=np.float32), horizon=50, model_action_dim=32
+        )
+
+
+def test_noise_finite_values() -> None:
+    noise = np.zeros((50, 32), dtype=np.float32)
+    noise[0, 0] = np.inf
+    with pytest.raises(ContractError, match="NaN or Inf"):
+        validate_noise(noise, horizon=50, model_action_dim=32)
+
+
+def test_sample_id_alignment(tmp_path: Path) -> None:
+    observations, bank = _write_pair(tmp_path)
+    with pytest.raises(ContractError, match="duplicates"):
+        load_paired_samples(
+            observations,
+            bank,
+            ["s0", "s0"],
+            image_keys=("observation/image", "observation/wrist_image"),
+            state_key="observation/state",
+            prompt_key="prompt",
+            state_dim=7,
+            horizon=50,
+            model_action_dim=32,
+        )
+
+
+def test_observation_hash_alignment(tmp_path: Path) -> None:
+    first = _load_pair(tmp_path / "first")[0]
+    second = _load_pair(tmp_path / "second")[0]
+    assert first.observation_sha256 == second.observation_sha256
+
+
+def test_noise_hash_alignment(tmp_path: Path) -> None:
+    first = _load_pair(tmp_path / "first")[0]
+    second = _load_pair(tmp_path / "second")[0]
+    assert first.noise_sha256 == second.noise_sha256
+
+
+def test_same_precision_repeatability() -> None:
+    actions = np.zeros((50, 7), dtype=np.float32)
+    normalized = np.zeros((50, 32), dtype=np.float32)
+    base = [
+        SampleRecord(
+            "s0",
+            "bf16",
+            arrays_from_result(
+                {"actions": actions, "normalized_actions": normalized}, contract()
+            ),
+            hashes={"observation": "o", "noise": "n"},
+        )
+    ]
+    candidate = [
+        SampleRecord(
+            "s0",
+            "bf16",
+            arrays_from_result(
+                {"actions": actions, "normalized_actions": normalized}, contract()
+            ),
+            hashes={"observation": "o", "noise": "n"},
+        )
+    ]
+    block = repeatability_block(
+        base,
+        candidate,
+        ComparisonContract(baseline_precision="bf16", candidate_precision="bf16"),
+    )
+    assert block["max_abs"] == 0.0
+    assert block["samples"][0]["domains"]["policy_actions"]["mae"] == 0.0
+    assert block["samples"][0]["domains"]["normalized_model"]["rmse"] == 0.0
+
+
+def test_all_nan_repeatability_fails_closed(tmp_path: Path) -> None:
+    actions = np.full((50, 7), np.nan, dtype=np.float32)
+    normalized = np.full((50, 32), np.nan, dtype=np.float32)
+    arrays = arrays_from_result(
+        {"actions": actions, "normalized_actions": normalized}, contract()
+    )
+    base = [
+        SampleRecord("s0", "bf16", arrays, hashes={"observation": "o", "noise": "n"})
+    ]
+    candidate = [
+        SampleRecord("s0", "bf16", arrays, hashes={"observation": "o", "noise": "n"})
+    ]
+    same = ComparisonContract(baseline_precision="bf16", candidate_precision="bf16")
+    block = repeatability_block(base, candidate, same)
+    assert block["max_abs"] is None
+    assert block["samples"][0]["max_abs"] is None
+
+    report = compare_outputs(base, candidate, same)
+    report["repeatability"] = block
+    cli = _compare_cli()
+    args = cli.build_parser().parse_args(
+        [
+            "run",
+            "--model-dir",
+            "unused",
+            "--observations",
+            "unused",
+            "--sample-ids",
+            "s0",
+            "--noise",
+            "unused.npz",
+            "--precisions",
+            "bf16,bf16",
+            "--repeatability-max-abs",
+            "1e-5",
+            "--out",
+            str(tmp_path / "report"),
+        ]
+    )
+    assert not hasattr(args, "action_horizon")
+    assert cli._finish(report, args) == cli.EXIT_GATE
+    gates = json.loads((tmp_path / "report" / "report.json").read_text())["gates"]
+    assert "missing_repeatability_max_abs" in gates["reasons"]
+
+
+def test_baseline_candidate_outputs() -> None:
+    base_actions = np.zeros((50, 7), dtype=np.float32)
+    cand_actions = base_actions.copy()
+    cand_actions[:5, :3] = 0.25
+    normalized = np.zeros((50, 32), dtype=np.float32)
+    base = [
+        SampleRecord(
+            "s0",
+            "bf16",
+            arrays_from_result(
+                {"actions": base_actions, "normalized_actions": normalized}, contract()
+            ),
+            hashes={"observation": "o", "noise": "n"},
+        )
+    ]
+    candidate = [
+        SampleRecord(
+            "s0",
+            "int8_dynamic",
+            arrays_from_result(
+                {"actions": cand_actions, "normalized_actions": normalized}, contract()
+            ),
+            hashes={"observation": "o", "noise": "n"},
+        )
+    ]
+    report = compare_outputs(base, candidate, contract())
+    sample = report["samples"][0]
+    prefix = sample["domains"]["policy_actions"]["slices"]["executed_prefix"]
+    suffix = sample["domains"]["policy_actions"]["slices"]["unused_suffix"]
+    assert prefix["mae"] == pytest.approx(3.0 / 7.0 * 0.25)
+    assert prefix["rmse"] == pytest.approx((3.0 / 7.0) ** 0.5 * 0.25)
+    assert prefix["max_abs"] == pytest.approx(0.25)
+    assert suffix["mae"] == 0.0
+    assert (
+        len(
+            sample["domains"]["policy_actions"]["slices"]["full_horizon"]["per_dim_mae"]
+        )
+        == 7
+    )
+    assert sample["gripper"]["slices"]["executed_prefix"]["disagreement_rate"] == 0.0
+
+
+def test_action_domain_shapes() -> None:
+    result = {
+        "actions": np.zeros((50, 7), dtype=np.float32),
+        "normalized_actions": np.zeros((50, 32), dtype=np.float32),
+    }
+    arrays = arrays_from_result(result, contract())
+    assert arrays["policy_actions"].shape == (50, 7)
+    assert arrays["normalized_model"].shape == (50, 32)
+    with pytest.raises(ContractError, match="normalized_model shape"):
+        arrays_from_result(
+            {
+                "actions": result["actions"],
+                "normalized_actions": np.zeros((50, 7), dtype=np.float32),
+            },
+            contract(),
+        )
+
+
+def test_noise_echo_is_checked() -> None:
+    noise = np.zeros((50, 32), dtype=np.float32)
+    assert verify_noise_echo({"noise": noise.copy()}, noise)
+    changed = noise.copy()
+    changed[0, 0] = 1.0
+    with pytest.raises(ContractError, match="differs"):
+        verify_noise_echo({"noise": changed}, noise)
+
+
+def _compare_cli():
+    if "compare_cli" in sys.modules:
+        return sys.modules["compare_cli"]
+    repo = Path(__file__).resolve().parents[1]
+    spec = importlib.util.spec_from_file_location(
+        "compare_cli", repo / "scripts" / "compare_pi05_precision.py"
+    )
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def test_run_command_pairs_fake_policies(tmp_path: Path, monkeypatch) -> None:
+    pytest.importorskip("apxinf.checkpoints")
+    cli = _compare_cli()
+    model, _, tokenizer, stats = _write_assets(tmp_path)
+    observations, bank = _write_pair(tmp_path)
+
+    class FakePolicy:
+        def __init__(self, label):
+            self.label = label
+            self.metadata = {
+                "model_type": "pi05",
+                "action_horizon": 50,
+                "model_action_dim": 32,
+                "action_dim": 7,
+                "model_variant": label,
+                "normalization": {"action": "mean_std/resolved"},
+            }
+
+        def infer(self, observation, noise=None):
+            actions = np.zeros((50, 7), dtype=np.float32)
+            if self.label == "int8_dynamic":
+                actions[:5, :3] = 0.125
+            return {
+                "actions": actions,
+                "normalized_actions": np.zeros((50, 32), dtype=np.float32),
+                "noise": noise.copy(),
+            }
+
+        def close(self):
+            pass
+
+    def fake_load(model_dir, **kwargs):
+        label = {"int8": "int8_dynamic", "bf16": "bf16"}[kwargs["precision"]]
+        return FakePolicy(label)
+
+    monkeypatch.setattr(eval_libero, "load_pi05_libero_policy", fake_load)
+    monkeypatch.setattr(cli, "_runtime_manifest", lambda: {"python": "test"})
+    parser = cli.build_parser()
+    common = [
+        "run",
+        "--model-dir",
+        str(model),
+        "--observations",
+        str(observations),
+        "--sample-ids",
+        "s0,s1,s2",
+        "--noise",
+        str(bank),
+        "--tokenizer",
+        str(tokenizer),
+        "--norm-stats",
+        str(stats),
+    ]
+    paired = parser.parse_args(
+        [
+            *common,
+            "--precisions",
+            "bf16,int8_dynamic",
+            "--out",
+            str(tmp_path / "paired"),
+        ]
+    )
+    assert cli.cmd_run(paired) == cli.EXIT_OK
+    report = json.loads((tmp_path / "paired" / "report.json").read_text())
+    assert report["pairing"]["engine_precisions"] == ["bf16", "int8"]
+    assert report["pairing"]["samples"][0]["noise_shape"] == [50, 32]
+    assert report["samples"][0]["domains"]["policy_actions"]["slices"][
+        "executed_prefix"
+    ]["mae"] == pytest.approx(3.0 / 7.0 * 0.125)
+
+    repeated = parser.parse_args(
+        [
+            *common,
+            "--precisions",
+            "bf16,bf16",
+            "--repeatability-max-abs",
+            "0",
+            "--out",
+            str(tmp_path / "repeated"),
+        ]
+    )
+    assert cli.cmd_run(repeated) == cli.EXIT_OK
+    repeated_report = json.loads((tmp_path / "repeated" / "report.json").read_text())
+    assert repeated_report["repeatability"]["max_abs"] == 0.0
+
+
+def test_mid_dump_uses_model_action_dim() -> None:
+    metadata = {"action_horizon": 50, "action_dim": 7, "model_action_dim": 32}
+    assert eval_libero._dump_noise_shape(metadata) == (50, 32)
+    with pytest.raises(ValueError, match="model_action_dim"):
+        eval_libero._dump_noise_shape({"action_horizon": 50, "action_dim": 7})
