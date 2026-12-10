@@ -28,6 +28,7 @@ import json
 import math
 import os
 import platform
+import zipfile
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -95,6 +96,33 @@ def validate_noise(
     return np.ascontiguousarray(array)
 
 
+def _open_npz(path: Path, *, label: str) -> np.lib.npyio.NpzFile:
+    if not path.is_file():
+        raise ContractError(f"{label} file not found: {path}")
+    try:
+        loaded = np.load(path, allow_pickle=False)
+    except (OSError, ValueError, zipfile.BadZipFile) as exc:
+        raise ContractError(f"cannot read {label} archive {path}: {exc}") from exc
+    if not isinstance(loaded, np.lib.npyio.NpzFile):
+        raise ContractError(f"{label} {path} must be an .npz archive, not a single array")
+    return loaded
+
+
+def _optional_int(
+    mapping: Mapping[str, Any], keys: Sequence[str], default: int, field_name: str
+) -> int:
+    for key in keys:
+        if key in mapping and mapping[key] is not None:
+            value = mapping[key]
+            if isinstance(value, bool) or not isinstance(value, int):
+                raise ContractError(
+                    f"checkpoint config field {field_name} ({key!r}) must be an integer, "
+                    f"got {value!r}"
+                )
+            return value
+    return default
+
+
 def load_paired_samples(
     observation_dir: str | Path,
     noise_path: str | Path,
@@ -124,7 +152,7 @@ def load_paired_samples(
     bank_path = Path(noise_path)
     selected_keys: list[str] = []
     samples: list[PairedSample] = []
-    with np.load(bank_path, allow_pickle=False) as bank:
+    with _open_npz(bank_path, label="noise bank") as bank:
         bank_files = set(bank.files)
         mapping: dict[str, str] = {}
         if "__meta_json__" in bank_files:
@@ -171,7 +199,7 @@ def load_paired_samples(
             observation_path = root / f"{name}.npz"
             if not observation_path.is_file():
                 raise ContractError(f"missing observation file {observation_path}")
-            with np.load(observation_path, allow_pickle=False) as data:
+            with _open_npz(observation_path, label=f"observation {name!r}") as data:
                 observation = {k: np.array(data[k]) for k in data.files}
             required = [*image_keys, state_key, prompt_key]
             missing = [k for k in required if k not in observation]
@@ -182,9 +210,15 @@ def load_paired_samples(
                 )
             for image_key in image_keys:
                 image = observation[image_key]
-                if image.dtype != np.uint8 or image.ndim != 3 or image.shape[-1] != 3:
+                if (
+                    image.dtype != np.uint8
+                    or image.ndim != 3
+                    or image.shape[0] <= 0
+                    or image.shape[1] <= 0
+                    or image.shape[-1] != 3
+                ):
                     raise ContractError(
-                        f"observation {name!r} field {image_key!r} must be uint8 HWC3, "
+                        f"observation {name!r} field {image_key!r} must be non-empty uint8 HWC3, "
                         f"got {image.dtype} {image.shape}"
                     )
             state = observation[state_key]
@@ -286,7 +320,7 @@ def checkpoint_manifest(
     )
     from apxinf.checkpoints.descriptor import (
         IDENTITY,
-        IDENTITY_MISSING_STATS,
+        RESOLVED,
     )
 
     root = Path(model_dir)
@@ -297,18 +331,40 @@ def checkpoint_manifest(
     except CheckpointError as exc:
         raise ContractError(str(exc)) from exc
 
-    config: dict[str, Any] = {}
     config_path = root / "config.json"
-    if config_path.is_file():
-        config = json.loads(config_path.read_text(encoding="utf-8"))
-    cfg_horizon = config.get("chunk_size") or config.get("action_horizon")
-    cfg_dim = config.get("max_action_dim") or config.get("action_dim")
     if layout.format == OPENPI_PYTORCH:
-        actual_horizon = int(layout.arch.get("action_horizon") or cfg_horizon or 0)
-        actual_model_dim = int(layout.arch.get("action_dim") or cfg_dim or 0)
+        actual_horizon = _optional_int(
+            layout.arch, ("action_horizon",), 50, "action_horizon"
+        )
+        actual_model_dim = _optional_int(
+            layout.arch, ("action_dim",), 32, "model_action_dim"
+        )
     else:
-        actual_horizon = int(cfg_horizon or layout.arch.get("action_horizon") or 0)
-        actual_model_dim = int(cfg_dim or layout.arch.get("action_dim") or 0)
+        config: dict[str, Any] = {}
+        if config_path.is_file():
+            try:
+                loaded_cfg = json.loads(config_path.read_text(encoding="utf-8"))
+            except (OSError, ValueError) as exc:
+                raise ContractError(
+                    f"cannot parse checkpoint config {config_path}: {exc}"
+                ) from exc
+            if not isinstance(loaded_cfg, dict):
+                raise ContractError(
+                    f"checkpoint config {config_path} must be a JSON object"
+                )
+            config = loaded_cfg
+        actual_horizon = _optional_int(
+            config,
+            ("chunk_size", "action_horizon"),
+            _optional_int(layout.arch, ("action_horizon",), 50, "action_horizon"),
+            "action_horizon",
+        )
+        actual_model_dim = _optional_int(
+            config,
+            ("max_action_dim", "action_dim"),
+            _optional_int(layout.arch, ("action_dim",), 32, "model_action_dim"),
+            "model_action_dim",
+        )
     if actual_horizon < 1 or int(horizon) < 1 or int(horizon) > actual_horizon:
         raise ContractError(
             f"requested horizon {horizon} incompatible with checkpoint horizon {actual_horizon}"
@@ -320,7 +376,7 @@ def checkpoint_manifest(
 
     plan = layout.normalization
     spec = None if plan is None else plan.action
-    if spec is None or spec.mode == IDENTITY or spec.status == IDENTITY_MISSING_STATS:
+    if spec is None or spec.mode == IDENTITY or spec.status != RESOLVED:
         raise ContractError(
             "checkpoint has no resolved action normalization statistics; "
             "identity passthrough is not accepted as policy_actions"
@@ -330,7 +386,10 @@ def checkpoint_manifest(
             f"action normalization width {spec.width}, expected {valid_action_dim}"
         )
 
-    tokenizer = resolve_tokenizer(root, tokenizer_path)
+    try:
+        tokenizer = resolve_tokenizer(root, tokenizer_path)
+    except CheckpointError as exc:
+        raise ContractError(str(exc)) from exc
     norm_stats_path: str | None
     if norm_stats is not None:
         normalization_source = Path(norm_stats)
@@ -342,27 +401,40 @@ def checkpoint_manifest(
         # LeRobot processor sidecar (.safetensors): hash the sidecar file for audit,
         # but pass norm_stats=None to load_policy so detect_checkpoint keeps the
         # LeRobot processor plan instead of parsing .safetensors as OpenPI JSON.
-        normalization_source = Path(spec.source)
+        if not spec.source:
+            raise ContractError(
+                "action normalization resolved without a source file path"
+            )
+        source_path = Path(spec.source)
+        normalization_source = (
+            source_path if source_path.is_absolute() else (root / source_path)
+        )
         norm_stats_path = None
     if not normalization_source.is_file():
         raise ContractError(
             f"normalization source {normalization_source} is not a file"
         )
 
-    weights = Path(checkpoint) if checkpoint is not None else root / "model.safetensors"
+    weights = (
+        Path(checkpoint)
+        if checkpoint is not None
+        else (layout.weights or root / "model.safetensors")
+    )
     if not weights.is_file():
         raise ContractError(f"checkpoint weights not found: {weights}")
 
     files: dict[str, dict[str, Any]] = {}
-    for label, file_path in (
+    audit_files = [
         ("checkpoint", weights),
-        ("config", config_path),
         ("metadata", root / "metadata.pt"),
         ("policy_preprocessor", root / "policy_preprocessor.json"),
         ("policy_postprocessor", root / "policy_postprocessor.json"),
         ("normalization", normalization_source),
         ("tokenizer", tokenizer),
-    ):
+    ]
+    if layout.format != OPENPI_PYTORCH:
+        audit_files.insert(1, ("config", config_path))
+    for label, file_path in audit_files:
         if file_path.is_file():
             files[label] = {
                 "path": str(file_path.resolve()),
@@ -409,7 +481,11 @@ def validate_policy_metadata(
             raise ContractError(
                 f"loaded policy metadata {key}={actual!r}, expected {expected!r}"
             )
-    normalization = metadata.get("normalization") or {}
+    normalization = metadata.get("normalization")
+    if not isinstance(normalization, Mapping):
+        raise ContractError(
+            f"loaded policy metadata normalization must be a mapping, got {normalization!r}"
+        )
     action = str(normalization.get("action", ""))
     if not action.endswith("/resolved") or action.startswith("identity"):
         raise ContractError(
@@ -865,7 +941,8 @@ def evaluate_gates(
     mae = prefix.get("mae")
     if max_prefix_mae is not None:
         if (
-            not isinstance(max_prefix_mae, (int, float))
+            isinstance(max_prefix_mae, bool)
+            or not isinstance(max_prefix_mae, (int, float))
             or not math.isfinite(float(max_prefix_mae))
             or float(max_prefix_mae) < 0.0
         ):
@@ -887,8 +964,10 @@ def evaluate_gates(
 
     safe_max_mae = (
         float(max_prefix_mae)
-        if isinstance(max_prefix_mae, (int, float))
+        if not isinstance(max_prefix_mae, bool)
+        and isinstance(max_prefix_mae, (int, float))
         and math.isfinite(float(max_prefix_mae))
+        and float(max_prefix_mae) >= 0.0
         else None
     )
     return {
@@ -905,10 +984,14 @@ def write_report(report: Mapping[str, Any], path: str | Path) -> None:
     target = Path(path)
     target.parent.mkdir(parents=True, exist_ok=True)
     temporary = target.with_name(target.name + ".tmp")
-    temporary.write_text(
-        json.dumps(report, indent=2, allow_nan=False) + "\n", encoding="utf-8"
-    )
-    os.replace(temporary, target)
+    try:
+        temporary.write_text(
+            json.dumps(report, indent=2, allow_nan=False) + "\n", encoding="utf-8"
+        )
+        os.replace(temporary, target)
+    except BaseException:
+        temporary.unlink(missing_ok=True)
+        raise
 
 
 def save_bundle(path: str | Path, records: Sequence[SampleRecord]) -> None:
@@ -940,27 +1023,65 @@ def save_bundle(path: str | Path, records: Sequence[SampleRecord]) -> None:
 
 
 def load_bundle(path: str | Path) -> list[SampleRecord]:
-    with np.load(Path(path), allow_pickle=False) as data:
+    bundle_path = Path(path)
+    with _open_npz(bundle_path, label="bundle") as data:
         if "meta" not in data.files:
             raise ContractError(f"bundle {path} is missing metadata")
-        meta = json.loads(str(data["meta"]))
+        try:
+            meta = json.loads(str(data["meta"]))
+        except ValueError as exc:
+            raise ContractError(f"bundle {path} has invalid JSON metadata: {exc}") from exc
+        if not isinstance(meta, dict):
+            raise ContractError(f"bundle {path} metadata must be a JSON object")
         if meta.get("schema") != SCHEMA_VERSION:
             raise ContractError(
                 f"bundle {path} has schema {meta.get('schema')!r}, "
                 f"expected {SCHEMA_VERSION!r}"
             )
+        raw_records = meta.get("records")
+        if not isinstance(raw_records, list):
+            raise ContractError(f"bundle {path} metadata 'records' must be a list")
+        data_files = set(data.files)
         records = []
-        for item in meta["records"]:
-            arrays = {
-                domain: np.array(data[f"{item['sample_id']}|{domain}"])
-                for domain in item["domains"]
-            }
+        for idx, item in enumerate(raw_records):
+            if not isinstance(item, dict):
+                raise ContractError(f"bundle {path} record[{idx}] must be a JSON object")
+            sample_id = item.get("sample_id")
+            precision = item.get("precision")
+            domains = item.get("domains")
+            hashes = item.get("hashes")
+            if not isinstance(sample_id, str) or not sample_id:
+                raise ContractError(
+                    f"bundle {path} record[{idx}] has invalid sample_id {sample_id!r}"
+                )
+            if not isinstance(precision, str) or not precision:
+                raise ContractError(
+                    f"bundle {path} record[{idx}] has invalid precision {precision!r}"
+                )
+            if not isinstance(domains, list) or not all(
+                isinstance(d, str) for d in domains
+            ):
+                raise ContractError(
+                    f"bundle {path} record[{idx}] has invalid domains {domains!r}"
+                )
+            if hashes is not None and not isinstance(hashes, Mapping):
+                raise ContractError(
+                    f"bundle {path} record[{idx}] hashes must be a mapping"
+                )
+            arrays = {}
+            for domain in domains:
+                key = f"{sample_id}|{domain}"
+                if key not in data_files:
+                    raise ContractError(
+                        f"bundle {path} is missing array {key!r} declared in metadata"
+                    )
+                arrays[domain] = np.array(data[key])
             records.append(
                 SampleRecord(
-                    sample_id=item["sample_id"],
-                    precision=item["precision"],
+                    sample_id=sample_id,
+                    precision=precision,
                     arrays=arrays,
-                    hashes=item.get("hashes") or {},
+                    hashes=dict(hashes) if hashes is not None else {},
                 )
             )
     return records

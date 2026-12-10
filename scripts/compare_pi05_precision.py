@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Compare offline action bundles or run strict real-checkpoint paired inference.
+r"""Compare offline action bundles or run strict real-checkpoint paired inference.
 
 Offline comparison::
 
@@ -10,8 +10,9 @@ Real-checkpoint v1 (explicit ids and an existing noise bank are mandatory)::
 
     python scripts/compare_pi05_precision.py run \
         --model-dir /path/pi05_libero_base \
-        --observations /path/obs_50 --sample-ids libero-000,libero-001,libero-002 \
-        --noise /path/saved_noise_50x32.npz \
+        --observations runs/obs_50 \
+        --sample-ids mid-libero_10-task0-trial0-replan0002 \
+        --noise runs/saved_noise.npz \
         --tokenizer /path/tokenizer.model --norm-stats /path/norm_stats.json \
         --precisions bf16,int8_dynamic --out runs/paired-v1
 
@@ -34,29 +35,33 @@ from pathlib import Path
 
 import numpy as np
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
+try:
+    from apxinf_robo import precision_compare as _pc
+except ModuleNotFoundError:
+    _SRC = str(Path(__file__).resolve().parents[1] / "src")
+    if _SRC not in sys.path:
+        sys.path.insert(0, _SRC)
+    from apxinf_robo import precision_compare as _pc
 
-from apxinf_robo.precision_compare import (
-    DOMAINS,
-    PRECISION_ALIASES,
-    ComparisonContract,
-    ContractError,
-    SampleRecord,
-    arrays_from_result,
-    checkpoint_manifest,
-    compare_outputs,
-    engine_precision,
-    environment_manifest,
-    evaluate_gates,
-    load_bundle,
-    load_paired_samples,
-    repeatability_block,
-    save_bundle,
-    sha256_file,
-    validate_policy_metadata,
-    verify_noise_echo,
-    write_report,
-)
+DOMAINS = _pc.DOMAINS
+PRECISION_ALIASES = _pc.PRECISION_ALIASES
+ComparisonContract = _pc.ComparisonContract
+ContractError = _pc.ContractError
+SampleRecord = _pc.SampleRecord
+arrays_from_result = _pc.arrays_from_result
+checkpoint_manifest = _pc.checkpoint_manifest
+compare_outputs = _pc.compare_outputs
+engine_precision = _pc.engine_precision
+environment_manifest = _pc.environment_manifest
+evaluate_gates = _pc.evaluate_gates
+load_bundle = _pc.load_bundle
+load_paired_samples = _pc.load_paired_samples
+repeatability_block = _pc.repeatability_block
+save_bundle = _pc.save_bundle
+sha256_file = _pc.sha256_file
+validate_policy_metadata = _pc.validate_policy_metadata
+verify_noise_echo = _pc.verify_noise_echo
+write_report = _pc.write_report
 
 EXIT_OK = 0
 EXIT_CONTRACT = 1
@@ -83,6 +88,18 @@ def _contract_from(
     )
 
 
+def _validate_max_prefix_mae(value: float | None, command: str) -> int | None:
+    if value is not None and (
+        isinstance(value, bool) or not math.isfinite(value) or value < 0.0
+    ):
+        print(
+            f"{command}: --max-prefix-mae must be a finite non-negative number",
+            file=sys.stderr,
+        )
+        return EXIT_CONTRACT
+    return None
+
+
 def _finish(report: dict, args: argparse.Namespace) -> int:
     gate = evaluate_gates(
         report,
@@ -107,7 +124,11 @@ def _finish(report: dict, args: argparse.Namespace) -> int:
             if tolerance is not None and math.isfinite(float(tolerance))
             else None
         )
-        gate["observed_repeatability_max_abs"] = observed
+        gate["observed_repeatability_max_abs"] = (
+            float(observed)
+            if isinstance(observed, (int, float)) and np.isfinite(observed)
+            else None
+        )
         if gate["reasons"]:
             gate["status"] = "failed"
     report["gates"] = gate
@@ -132,6 +153,9 @@ def _finish(report: dict, args: argparse.Namespace) -> int:
 
 
 def cmd_compare(args: argparse.Namespace) -> int:
+    bad_mae = _validate_max_prefix_mae(args.max_prefix_mae, "compare")
+    if bad_mae is not None:
+        return bad_mae
     try:
         contract = _contract_from(args)
         baseline = load_bundle(args.baseline)
@@ -276,11 +300,31 @@ def cmd_run(args: argparse.Namespace) -> int:
             file=sys.stderr,
         )
         return EXIT_CONTRACT
+    if labels[0] != labels[1] and args.repeatability_max_abs is not None:
+        print(
+            "run: --repeatability-max-abs applies only to same-precision runs "
+            "(for example --precisions bf16,bf16)",
+            file=sys.stderr,
+        )
+        return EXIT_CONTRACT
     if args.repeatability_max_abs is not None and (
         not math.isfinite(args.repeatability_max_abs) or args.repeatability_max_abs < 0
     ):
         print(
             "run: --repeatability-max-abs must be a finite non-negative number",
+            file=sys.stderr,
+        )
+        return EXIT_CONTRACT
+    bad_mae = _validate_max_prefix_mae(args.max_prefix_mae, "run")
+    if bad_mae is not None:
+        return bad_mae
+    if args.flow_start_time is not None and (
+        not math.isfinite(args.flow_start_time)
+        or args.flow_start_time <= 0.0
+        or args.flow_start_time > 1.0
+    ):
+        print(
+            "run: --flow-start-time must be finite and in (0, 1]",
             file=sys.stderr,
         )
         return EXIT_CONTRACT
@@ -300,6 +344,11 @@ def cmd_run(args: argparse.Namespace) -> int:
         )
 
         convention = libero_convention()
+        if args.num_views != len(convention.image_keys):
+            raise ContractError(
+                f"LIBERO v1 requires --num-views {len(convention.image_keys)}, "
+                f"got {args.num_views}"
+            )
         samples = load_paired_samples(
             args.observations,
             args.noise,
@@ -467,12 +516,8 @@ def build_parser() -> argparse.ArgumentParser:
     sub = parser.add_subparsers(dest="command", required=True)
     precision_choices = ", ".join(sorted(PRECISION_ALIASES))
 
-    def common(p: argparse.ArgumentParser) -> None:
-        p.add_argument(
-            "--out",
-            required=True,
-            help="output directory (writes report.json and .npz bundles) or explicit .json report path",
-        )
+    def common(p: argparse.ArgumentParser, *, out_help: str) -> None:
+        p.add_argument("--out", required=True, help=out_help)
         p.add_argument(
             "--horizon",
             type=int,
@@ -544,7 +589,10 @@ def build_parser() -> argparse.ArgumentParser:
         default="int8_dynamic",
         help="precision label recorded in candidate bundle (default: int8_dynamic)",
     )
-    common(compare)
+    common(
+        compare,
+        out_help="output directory (writes report.json) or explicit .json report path",
+    )
     compare.set_defaults(handler=cmd_compare)
 
     run = sub.add_parser("run", help="strict real-checkpoint paired inference")
@@ -641,7 +689,10 @@ def build_parser() -> argparse.ArgumentParser:
         default=None,
         help="required predeclared max-abs error threshold for same-precision repeatability (e.g. bf16,bf16)",
     )
-    common(run)
+    common(
+        run,
+        out_help="output directory (writes report.json and per-precision .npz bundles) or explicit .json report path",
+    )
     run.set_defaults(handler=cmd_run)
     return parser
 

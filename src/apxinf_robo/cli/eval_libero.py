@@ -125,6 +125,15 @@ class ObservationRecorder:
             raise ValueError(f"max_total must be >= 1, got {max_total}")
         if seed < 0:
             raise ValueError(f"seed must be >= 0, got {seed}")
+        if noise_bank is not None and (
+            noise_shape is None
+            or len(noise_shape) != 2
+            or int(noise_shape[0]) < 1
+            or int(noise_shape[1]) < 1
+        ):
+            raise ValueError(
+                f"noise_bank requires a positive 2D noise_shape, got {noise_shape!r}"
+            )
         self.directory = pathlib.Path(directory)
         self.directory.mkdir(parents=True, exist_ok=True)
         self.manifest = self.directory / "manifest.jsonl"
@@ -618,6 +627,7 @@ def load_pi05_libero_policy(
     flow_start_time=None,
     discrete_state: bool | None = None,
     seed: int = 0,
+    metadata_model_type: str | None = None,
 ):
     """Load PI0.5 with the same LIBERO wire and processor contract as eval-libero."""
     from ..engine import load_policy
@@ -648,7 +658,11 @@ def load_pi05_libero_policy(
         state_key=state_key if state_key is not None else convention.state_key,
         prompt_key=prompt_key if prompt_key is not None else convention.prompt_key,
         seed=seed,
-        metadata={"precision": precision, "policy": "libero", "model_type": model_type},
+        metadata={
+            "precision": precision,
+            "policy": "libero",
+            "model_type": metadata_model_type or model_type,
+        },
         **{name: value for name, value in optional.items() if value is not None},
     )
 
@@ -764,66 +778,32 @@ class InProcessBackend:
         # users never pay for it.
         from apxinf.policies.auto import _read_model_type
 
-        from ..engine import load_policy
-
         self.model_type = args.model_type or _read_model_type(args.model_dir)
         if self.model_type == "qwen_drive":
             raise ValueError(
                 "Qwen-Drive is a driving planner, not a LIBERO robot policy"
             )
 
-        if self.model_type == "pi05":
-            self._policy = load_pi05_libero_policy(
-                args.model_dir,
-                precision=args.precision,
-                model_type=self.model_type,
-                device=args.device,
-                action_dim=args.action_dim,
-                tokenizer_path=args.tokenizer,
-                norm_stats=args.norm_stats,
-                norm_key=args.norm_key,
-                checkpoint=args.checkpoint,
-                calibration=args.calibration,
-                tactics=args.tactics,
-                action_horizon=args.action_horizon,
-                num_views=args.num_views,
-                num_flow_steps=args.num_flow_steps,
-                flow_start_time=args.flow_start_time,
-                discrete_state=args.discrete_state,
-                seed=args.model_seed if args.model_seed is not None else args.seed,
-            )
-        else:
-            options = {
-                "checkpoint": args.checkpoint,
-                "calibration": args.calibration,
-                "tactics": args.tactics,
-                "tokenizer_path": args.tokenizer,
-                "norm_stats": args.norm_stats,
-                "norm_key": args.norm_key,
-                "action_horizon": args.action_horizon,
-                "num_views": args.num_views,
-                "num_flow_steps": args.num_flow_steps,
-                "flow_start_time": args.flow_start_time,
-                "discrete_state": args.discrete_state,
-                "seed": args.model_seed if args.model_seed is not None else args.seed,
-            }
-            convention = libero_convention()
-            self._policy = load_policy(
-                args.model_dir,
-                model_type=args.model_type,
-                device=args.device,
-                precision=args.precision,
-                action_dim=(args.action_dim or None),
-                image_keys=convention.image_keys,
-                state_key=convention.state_key,
-                prompt_key=convention.prompt_key,
-                metadata={
-                    "precision": args.precision,
-                    "policy": "libero",
-                    "model_type": self.model_type,
-                },
-                **{name: value for name, value in options.items() if value is not None},
-            )
+        self._policy = load_pi05_libero_policy(
+            args.model_dir,
+            precision=args.precision,
+            model_type=self.model_type if self.model_type == "pi05" else args.model_type,
+            device=args.device,
+            action_dim=args.action_dim,
+            tokenizer_path=args.tokenizer,
+            norm_stats=args.norm_stats,
+            norm_key=args.norm_key,
+            checkpoint=args.checkpoint,
+            calibration=args.calibration,
+            tactics=args.tactics,
+            action_horizon=args.action_horizon,
+            num_views=args.num_views,
+            num_flow_steps=args.num_flow_steps,
+            flow_start_time=args.flow_start_time,
+            discrete_state=args.discrete_state,
+            seed=args.model_seed if args.model_seed is not None else args.seed,
+            metadata_model_type=self.model_type,
+        )
         self.metadata = dict(getattr(self._policy, "metadata", {}))
 
     def infer(
@@ -1165,10 +1145,16 @@ def build_parser() -> argparse.ArgumentParser:
         "names as capture-libero, so one reader serves both",
     )
     parser.add_argument(
-        "--dump-skip", type=int, default=2, help="replans skipped per episode"
+        "--dump-skip",
+        type=int,
+        default=2,
+        help="replans skipped per episode before dumping (default: 2)",
     )
     parser.add_argument(
-        "--dump-every", type=int, default=1, help="save every Nth replan after the skip"
+        "--dump-every",
+        type=int,
+        default=1,
+        help="save every Nth replan after the skip (default: 1)",
     )
     parser.add_argument(
         "--dump-max-per-episode",
@@ -1446,6 +1432,11 @@ def main(argv=None) -> None:
         if args.dump_observations is not None:
             noise_shape = None
             if args.dump_noise_bank is not None:
+                if backend.model_type in _GR00T_TYPES:
+                    raise ValueError(
+                        "--dump-noise-bank is not supported for named-state models "
+                        f"such as {backend.model_type!r}"
+                    )
                 noise_shape = _dump_noise_shape(backend.metadata)
             recorder = ObservationRecorder(
                 args.dump_observations,
@@ -1567,9 +1558,11 @@ def main(argv=None) -> None:
                 finally:
                     env.close()
     finally:
-        if recorder is not None:
-            recorder.close()
-        backend.close()
+        try:
+            if recorder is not None:
+                recorder.close()
+        finally:
+            backend.close()
 
     write_summary(
         args.summary_json, ledger, expected_keys, args.precision, transport, identity

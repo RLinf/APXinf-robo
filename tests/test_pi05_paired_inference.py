@@ -10,7 +10,10 @@ from __future__ import annotations
 import hashlib
 import importlib.util
 import json
+import pickle
+import struct
 import sys
+import zipfile
 from pathlib import Path
 
 import numpy as np
@@ -202,54 +205,173 @@ def test_tokenizer_identity(tmp_path: Path) -> None:
     )
 
 
+def _write_safetensors(path: Path, tensors: dict[str, list[float]]) -> Path:
+    header: dict[str, object] = {}
+    chunks: list[bytes] = []
+    offset = 0
+    for name, values in tensors.items():
+        array = np.asarray(values, dtype=np.float32)
+        raw = array.tobytes()
+        header[name] = {
+            "dtype": "F32",
+            "shape": list(array.shape),
+            "data_offsets": [offset, offset + len(raw)],
+        }
+        chunks.append(raw)
+        offset += len(raw)
+    header_bytes = json.dumps(header).encode("utf-8")
+    path.write_bytes(
+        struct.pack("<Q", len(header_bytes)) + header_bytes + b"".join(chunks)
+    )
+    return path
+
+
+def _write_metadata_pt(path: Path, payload: dict) -> Path:
+    with zipfile.ZipFile(path, "w") as archive:
+        archive.writestr("metadata/data.pkl", pickle.dumps(payload, protocol=2))
+        archive.writestr("metadata/version", "3\n")
+    return path
+
+
 @needs_apxinf
 def test_lerobot_sidecar_normalization_keeps_norm_stats_path_none(
-    tmp_path: Path, monkeypatch
+    tmp_path: Path,
 ) -> None:
-    """LeRobot .safetensors processor sidecars are hashed but not passed as --norm-stats."""
-    model, _, _, stats = _write_assets(tmp_path)
-    stats.unlink()
-    sidecar = model / "policy_postprocessor_step_0_unnormalizer_processor.safetensors"
-    sidecar.write_bytes(b"fake-safetensors-sidecar")
-
-    from dataclasses import replace
-
-    from apxinf.checkpoints import (
-        NormalizationPlan,
-        TransformSpec,
+    """Real LeRobot processor dir (omitting max_action_dim) passes preflight with norm_stats_path=None."""
+    model = tmp_path / "lerobot_model"
+    model.mkdir()
+    (model / "model.safetensors").write_bytes(b"tiny-checkpoint")
+    (model / "tokenizer.model").write_bytes(b"tiny-tokenizer")
+    # Real LeRobot configs frequently omit max_action_dim (Rust Pi05Config defaults to 32).
+    (model / "config.json").write_text(
+        json.dumps(
+            {
+                "type": "pi05",
+                "chunk_size": 50,
+                "input_features": {
+                    "observation.images.image": {"type": "VISUAL", "shape": [3, 256, 256]},
+                    "observation.state": {"type": "STATE", "shape": [7]},
+                },
+                "output_features": {"action": {"type": "ACTION", "shape": [7]}},
+            }
+        ),
+        encoding="utf-8",
+    )
+    norm_map = {"VISUAL": "IDENTITY", "STATE": "MEAN_STD", "ACTION": "MEAN_STD"}
+    pre_file = "policy_preprocessor_step_2_normalizer_processor.safetensors"
+    post_file = "policy_postprocessor_step_0_unnormalizer_processor.safetensors"
+    (model / "policy_preprocessor.json").write_text(
+        json.dumps(
+            {
+                "name": "policy_preprocessor",
+                "steps": [
+                    {
+                        "registry_name": "normalizer_processor",
+                        "state_file": pre_file,
+                        "config": {
+                            "eps": 1e-8,
+                            "features": {
+                                "observation.state": {"type": "STATE", "shape": [7]},
+                                "action": {"type": "ACTION", "shape": [7]},
+                            },
+                            "norm_map": norm_map,
+                        },
+                    }
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    (model / "policy_postprocessor.json").write_text(
+        json.dumps(
+            {
+                "name": "policy_postprocessor",
+                "steps": [
+                    {
+                        "registry_name": "unnormalizer_processor",
+                        "state_file": post_file,
+                        "config": {
+                            "eps": 1e-8,
+                            "features": {"action": {"type": "ACTION", "shape": [7]}},
+                            "norm_map": norm_map,
+                        },
+                    }
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    _write_safetensors(
+        model / pre_file,
+        {
+            "observation.state.mean": [0.0] * 7,
+            "observation.state.std": [1.0] * 7,
+            "action.mean": [0.0] * 7,
+            "action.std": [1.0] * 7,
+        },
+    )
+    sidecar = _write_safetensors(
+        model / post_file,
+        {"action.mean": [0.0] * 7, "action.std": [1.0] * 7},
     )
 
-    real_detect = __import__(
-        "apxinf.checkpoints", fromlist=["detect_checkpoint"]
-    ).detect_checkpoint
-
-    def fake_detect(model_dir, **kwargs):
-        layout = real_detect(model_dir, **kwargs)
-        action_norm = TransformSpec(
-            feature_key="action",
-            mode="mean_std",
-            width=7,
-            eps=1e-8,
-            values={"mean": (0.0,) * 7, "std": (1.0,) * 7},
-            source=str(sidecar),
-        )
-        return replace(
-            layout,
-            norm_stats=None,
-            normalization=NormalizationPlan(
-                state=None if layout.normalization is None else layout.normalization.state,
-                action=action_norm,
-            ),
-        )
-
-    monkeypatch.setattr("apxinf.checkpoints.detect_checkpoint", fake_detect)
     manifest = checkpoint_manifest(model)
+    assert manifest["model_action_dim"] == 32
+    assert manifest["action_horizon"] == 50
     assert manifest["norm_stats_path"] is None
     assert manifest["files"]["normalization"]["path"] == str(sidecar.resolve())
     assert (
         manifest["files"]["normalization"]["sha256"]
         == hashlib.sha256(sidecar.read_bytes()).hexdigest()
     )
+
+
+@needs_apxinf
+def test_openpi_pytorch_manifest_ignores_stray_config_and_missing_tokenizer_raises_contract_error(
+    tmp_path: Path,
+) -> None:
+    model = tmp_path / "openpi_model"
+    model.mkdir()
+    (model / "model.safetensors").write_bytes(b"tiny-openpi")
+    (model / "tokenizer.model").write_bytes(b"tiny-tokenizer")
+    # Stray invalid config.json must be ignored when metadata.pt defines OPENPI_PYTORCH.
+    (model / "config.json").write_text("{not valid json", encoding="utf-8")
+    _write_metadata_pt(
+        model / "metadata.pt",
+        {
+            "config": {
+                "model": {"action_dim": 32, "action_horizon": 50, "pi05": True},
+                "data": {"assets": {"asset_id": "libero-asset"}},
+            }
+        },
+    )
+    stats = model / "assets" / "libero-asset" / "norm_stats.json"
+    stats.parent.mkdir(parents=True)
+    stats.write_text(
+        json.dumps(
+            {
+                "norm_stats": {
+                    "actions": {
+                        "q01": [-1.0] * 7,
+                        "q99": [1.0] * 7,
+                        "mean": [0.0] * 7,
+                        "std": [1.0] * 7,
+                    }
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    manifest = checkpoint_manifest(model)
+    assert manifest["layout"] == "openpi_pytorch"
+    assert manifest["norm_stats_path"] == str(stats.resolve())
+    assert "config" not in manifest["files"]
+
+    # Missing tokenizer raises ContractError (not raw CheckpointError).
+    (model / "tokenizer.model").unlink()
+    with pytest.raises(ContractError, match="tokenizer"):
+        checkpoint_manifest(model)
 
 
 def test_noise_shape() -> None:
@@ -556,7 +678,8 @@ def test_run_command_pairs_fake_policies(tmp_path: Path, monkeypatch) -> None:
     repeated_report = json.loads((tmp_path / "repeated" / "report.json").read_text())
     assert repeated_report["repeatability"]["max_abs"] == 0.0
 
-    # Non-finite repeatability bound is rejected as a contract failure.
+    # Non-finite repeatability bound, cross-precision repeatability flag, and invalid
+    # --max-prefix-mae are all rejected in preflight with EXIT_CONTRACT (1).
     nan_repeat = parser.parse_args(
         [
             *common,
@@ -569,6 +692,59 @@ def test_run_command_pairs_fake_policies(tmp_path: Path, monkeypatch) -> None:
         ]
     )
     assert cli.cmd_run(nan_repeat) == cli.EXIT_CONTRACT
+
+    cross_repeat = parser.parse_args(
+        [
+            *common,
+            "--precisions",
+            "bf16,int8_dynamic",
+            "--repeatability-max-abs",
+            "1e-4",
+            "--out",
+            str(tmp_path / "cross_repeat"),
+        ]
+    )
+    assert cli.cmd_run(cross_repeat) == cli.EXIT_CONTRACT
+
+    bad_mae_run = parser.parse_args(
+        [
+            *common,
+            "--precisions",
+            "bf16,int8_dynamic",
+            "--max-prefix-mae",
+            "-0.1",
+            "--out",
+            str(tmp_path / "bad_mae_run"),
+        ]
+    )
+    assert cli.cmd_run(bad_mae_run) == cli.EXIT_CONTRACT
+
+    # Inference exception returns EXIT_INFER (2) and closes the policy cleanly.
+    closed_flags: list[bool] = []
+
+    class FailingPolicy(FakePolicy):
+        def infer(self, observation, noise=None):
+            raise RuntimeError("synthetic gpu failure")
+
+        def close(self):
+            closed_flags.append(True)
+
+    monkeypatch.setattr(
+        eval_libero,
+        "load_pi05_libero_policy",
+        lambda model_dir, **kwargs: FailingPolicy("bf16"),
+    )
+    infer_fail = parser.parse_args(
+        [
+            *common,
+            "--precisions",
+            "bf16,int8_dynamic",
+            "--out",
+            str(tmp_path / "infer_fail"),
+        ]
+    )
+    assert cli.cmd_run(infer_fail) == cli.EXIT_INFER
+    assert closed_flags == [True]
 
     # Metadata contract mismatch during inference returns EXIT_CONTRACT, not EXIT_INFER.
     monkeypatch.setattr(

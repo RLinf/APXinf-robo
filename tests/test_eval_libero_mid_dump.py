@@ -201,25 +201,35 @@ def test_dumping_without_a_noise_bank_leaves_the_episode_untouched(tmp_path: pat
 
 
 def test_resumed_run_keeps_existing_noise_entries(tmp_path: pathlib.Path) -> None:
+    dump_dir = tmp_path / "shared_dumps"
     bank = tmp_path / "noise.npz"
     first = eval_libero.ObservationRecorder(
-        tmp_path / "d1", skip=0, every=1, max_total=1, noise_bank=bank, noise_shape=(2, 3)
+        dump_dir, skip=0, every=1, max_total=2, noise_bank=bank, noise_shape=(2, 3)
     )
-    _episode(tmp_path, first, max_steps=1)
+    _episode(tmp_path, first, max_steps=1, task_id=0)
     first.close()
     with np.load(bank, allow_pickle=False) as existing:
         before = set(existing.files)
 
+    # Re-open the SAME dump directory and noise bank as a resumed evaluation.
     second = eval_libero.ObservationRecorder(
-        tmp_path / "d2", skip=0, every=1, max_total=1, noise_bank=bank, noise_shape=(2, 3)
+        dump_dir, skip=0, every=1, max_total=2, noise_bank=bank, noise_shape=(2, 3)
     )
+    assert second.total == 1
     _episode(tmp_path, second, max_steps=1, task_id=1)
     second.close()
     with np.load(bank, allow_pickle=False) as updated:
         after = set(updated.files)
 
+    manifest_lines = (dump_dir / "manifest.jsonl").read_text(encoding="utf-8").splitlines()
+    assert len(manifest_lines) == 2
     assert before, "the first run recorded no noise"
     assert before < after, f"resume dropped entries: {before} -> {after}"
+
+    with pytest.raises(ValueError, match="noise_shape"):
+        eval_libero.ObservationRecorder(
+            tmp_path / "bad_bank", noise_bank=tmp_path / "n.npz", noise_shape=None
+        )
 
 
 def test_retry_deduplicates_manifest_and_flushes_noise_bank(tmp_path: pathlib.Path) -> None:

@@ -626,6 +626,25 @@ python scripts/compare_pi05_precision.py compare \
 Exit codes for `scripts/compare_pi05_precision.py`: `0` passed, `1` contract or
 data error, `2` inference error, `3` accuracy or repeatability gate failed.
 
+Prerequisites and notes:
+
+- **Tokenizer & quantization assets**: place `tokenizer.model` (or
+  `paligemma_tokenizer.model`) in `<path-to-model>` or pass `--tokenizer` /
+  `APXINF_TOKENIZER`; `fp8_static` additionally requires `--calibration`
+  (Thor/SM110+ only).
+- **Sample IDs & outputs**: discover captured IDs from
+  `runs/obs_50/manifest.jsonl`. `run --out runs/paired` writes `report.json`
+  alongside `baseline_<label>.npz` and `candidate_<label>.npz`.
+- **Matching horizon & precision labels**: `--horizon` defaults to `50` and must
+  match the captured noise bank (for example pass `--horizon 10` if you captured
+  with `--action-horizon 10`). For offline `compare`, pass `--baseline-precision`
+  and `--candidate-precision` whenever comparing labels other than the default
+  `bf16` vs `int8_dynamic`.
+- **v1 scope & ledger isolation**: paired inference currently targets `pi05`
+  with `discrete_state=False`; `--dump-noise-bank` is ApxInf-only and tags
+  `results.jsonl` (`dump_noise_bank: true`) so noise-injected dumps cannot be
+  mixed into standard evaluation ledgers.
+
 
 ## Benchmark
 

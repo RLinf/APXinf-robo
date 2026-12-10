@@ -381,3 +381,99 @@ def test_load_bundle_rejects_unknown_schema(tmp_path: Path) -> None:
     )
     with pytest.raises(ContractError, match="has schema 'other_v0'"):
         load_bundle(bad_bundle)
+
+
+def test_load_bundle_and_cli_compare_reject_npy_malformed_meta_and_bad_mae(
+    tmp_path: Path,
+) -> None:
+    cli = _cli()
+    actions = np.zeros((4, 7), dtype=np.float32)
+    base_bundle = tmp_path / "base.npz"
+    save_bundle(base_bundle, [record("s0", "bf16", actions)])
+    args = ["--horizon", "4", "--executed-prefix", "2", "--full-action-dim", "10"]
+
+    # .npy single-array file is rejected with ContractError and CLI exit 1.
+    npy_file = tmp_path / "not_npz.npy"
+    np.save(npy_file, actions)
+    with pytest.raises(ContractError, match="must be an .npz archive"):
+        load_bundle(npy_file)
+    assert (
+        cli.main(
+            [
+                "compare",
+                "--baseline",
+                str(base_bundle),
+                "--candidate",
+                str(npy_file),
+                "--out",
+                str(tmp_path / "npy_out"),
+                *args,
+            ]
+        )
+        == 1
+    )
+
+    # Malformed meta payloads (list, null records, missing array) fail cleanly.
+    for name, payload in (
+        ("meta_list.npz", json.dumps([])),
+        (
+            "meta_null_records.npz",
+            json.dumps({"schema": "pi05_cross_precision_v1", "records": None}),
+        ),
+        (
+            "meta_missing_array.npz",
+            json.dumps(
+                {
+                    "schema": "pi05_cross_precision_v1",
+                    "records": [
+                        {
+                            "sample_id": "s0",
+                            "precision": "int8_dynamic",
+                            "domains": ["policy_actions"],
+                        }
+                    ],
+                }
+            ),
+        ),
+    ):
+        corrupt = tmp_path / name
+        np.savez(corrupt, meta=np.asarray(payload))
+        with pytest.raises(ContractError):
+            load_bundle(corrupt)
+        assert (
+            cli.main(
+                [
+                    "compare",
+                    "--baseline",
+                    str(base_bundle),
+                    "--candidate",
+                    str(corrupt),
+                    "--out",
+                    str(tmp_path / f"out_{name}"),
+                    *args,
+                ]
+            )
+            == 1
+        )
+
+    # Negative/NaN --max-prefix-mae fails in preflight with EXIT_CONTRACT (1).
+    cand_bundle = tmp_path / "cand.npz"
+    save_bundle(cand_bundle, [record("s0", "int8_dynamic", actions)])
+    for bad_mae in ("-0.1", "nan"):
+        assert (
+            cli.main(
+                [
+                    "compare",
+                    "--baseline",
+                    str(base_bundle),
+                    "--candidate",
+                    str(cand_bundle),
+                    "--max-prefix-mae",
+                    bad_mae,
+                    "--out",
+                    str(tmp_path / f"bad_mae_{bad_mae}"),
+                    *args,
+                ]
+            )
+            == 1
+        )
