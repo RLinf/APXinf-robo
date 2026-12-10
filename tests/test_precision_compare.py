@@ -21,12 +21,15 @@ from apxinf_robo.precision_compare import (
     ComparisonContract,
     ContractError,
     SampleRecord,
+    arrays_from_result,
     compare_outputs,
     evaluate_gates,
     load_bundle,
+    repeatability_block,
     save_bundle,
     sign_class,
     validate_contract,
+    validate_policy_metadata,
     write_report,
 )
 
@@ -77,7 +80,7 @@ def test_control_groups_split_translation_rotation_gripper() -> None:
     cand[:, 6] = 0.25
     report = pair(base, cand)
     groups = report["domains"]["policy_actions"]["slices"]["executed_prefix"]["groups"]
-    assert groups["translation_command"]["rows"] == [0, 3]
+    assert groups["translation_command"]["dims"] == [0, 3]
     assert groups["translation_command"]["mae"] == pytest.approx(1.0)
     assert groups["rotation_command"]["mae"] == pytest.approx(0.5)
     assert groups["gripper_command"]["mae"] == pytest.approx(0.25)
@@ -282,3 +285,99 @@ def test_comparator_never_imports_the_engine() -> None:
     )
     assert completed.returncode == 0, completed.stderr
     assert completed.stdout.strip() == "pi05_cross_precision_v1"
+
+
+def test_contract_rejects_heterogeneous_domains_across_samples() -> None:
+    actions = np.zeros((4, 7), dtype=np.float32)
+    normalized = np.zeros((4, 10), dtype=np.float32)
+    base = [
+        SampleRecord("s0", "bf16", {"policy_actions": actions}),
+        SampleRecord("s1", "bf16", {"normalized_model": normalized}),
+    ]
+    cand = [
+        SampleRecord("s0", "int8_dynamic", {"policy_actions": actions}),
+        SampleRecord("s1", "int8_dynamic", {"normalized_model": normalized}),
+    ]
+    with pytest.raises(ContractError, match="inconsistent action domains"):
+        validate_contract(base, cand, contract())
+
+
+def test_evaluate_gates_rejects_nan_negative_and_missing_domain() -> None:
+    actions = np.zeros((4, 7), dtype=np.float32)
+    report = pair(actions)
+    nan_gate = evaluate_gates(report, max_prefix_mae=float("nan"))
+    assert nan_gate["status"] == "failed"
+    assert "invalid_max_prefix_mae" in nan_gate["reasons"]
+
+    neg_gate = evaluate_gates(report, max_prefix_mae=-0.1)
+    assert neg_gate["status"] == "failed"
+    assert "invalid_max_prefix_mae" in neg_gate["reasons"]
+
+    missing_domain = evaluate_gates(
+        report, max_prefix_mae=0.1, domain="normalized_model"
+    )
+    assert missing_domain["status"] == "failed"
+    assert "missing_gate_domain" in missing_domain["reasons"]
+
+
+def test_repeatability_partial_nan_returns_null_max_abs() -> None:
+    base_actions = np.zeros((4, 7), dtype=np.float32)
+    cand_actions = base_actions.copy()
+    cand_actions[0, 0] = np.nan
+    same = contract(baseline_precision="bf16", candidate_precision="bf16")
+    block = repeatability_block(
+        [record("s0", "bf16", base_actions)],
+        [record("s0", "bf16", cand_actions)],
+        same,
+    )
+    assert block["samples"][0]["non_finite"] == 1
+    assert block["samples"][0]["max_abs"] is None
+    assert block["max_abs"] is None
+
+
+def test_validate_policy_metadata_rejects_absent_normalization_and_unknown_label() -> None:
+    valid = {
+        "model_type": "pi05",
+        "action_horizon": 4,
+        "model_action_dim": 10,
+        "action_dim": 7,
+        "model_variant": "bf16",
+        "normalization": {"action": "quantile/resolved"},
+    }
+    validate_policy_metadata(valid, report_label="bf16", contract=contract())
+
+    with pytest.raises(ContractError, match="unsupported report precision label"):
+        validate_policy_metadata(valid, report_label="bogus", contract=contract())
+
+    for bad_norm in ("absent", "identity/resolved", "identity", "quantile/unresolved"):
+        bad = {**valid, "normalization": {"action": bad_norm}}
+        with pytest.raises(ContractError, match="action normalization is not resolved"):
+            validate_policy_metadata(bad, report_label="bf16", contract=contract())
+
+
+def test_arrays_from_result_rejects_missing_or_non_float_actions() -> None:
+    normalized = np.zeros((4, 10), dtype=np.float32)
+    with pytest.raises(ContractError, match="must contain actions"):
+        arrays_from_result({"normalized_actions": normalized}, contract())
+    with pytest.raises(ContractError, match="cannot be None"):
+        arrays_from_result(
+            {"actions": None, "normalized_actions": normalized}, contract()
+        )
+    with pytest.raises(ContractError, match="floating-point dtype"):
+        arrays_from_result(
+            {
+                "actions": np.zeros((4, 7), dtype=np.int32),
+                "normalized_actions": normalized,
+            },
+            contract(),
+        )
+
+
+def test_load_bundle_rejects_unknown_schema(tmp_path: Path) -> None:
+    bad_bundle = tmp_path / "bad_schema.npz"
+    np.savez(
+        bad_bundle,
+        meta=np.asarray(json.dumps({"schema": "other_v0", "records": []})),
+    )
+    with pytest.raises(ContractError, match="has schema 'other_v0'"):
+        load_bundle(bad_bundle)

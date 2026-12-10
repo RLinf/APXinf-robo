@@ -55,6 +55,7 @@ import pathlib
 import sys
 import time
 import traceback
+import zlib
 from typing import Protocol
 
 import numpy as np
@@ -96,9 +97,9 @@ class ObservationRecorder:
     episode the frame came from.
 
     With a noise bank requested, the chunk is driven by ``[horizon, dim]`` float32
-    noise derived from ``(seed, task_id, trial_id, replan)`` and saved under the same
-    sample id, which makes a paired capture reproducible. That noise is not the
-    backend's internal sampling, so such a run is not numerically comparable to one
+    noise derived from ``(seed, suite, task_id, trial_id, replan)`` and saved under
+    the same sample id, which makes a paired capture reproducible. That noise is not
+    the backend's internal sampling, so such a run is not numerically comparable to one
     without this flag; the flag is an explicit choice for that reason.
     """
 
@@ -114,11 +115,21 @@ class ObservationRecorder:
         noise_shape: tuple[int, int] | None = None,
         seed: int = 0,
     ) -> None:
+        if skip < 0:
+            raise ValueError(f"skip must be >= 0, got {skip}")
+        if every < 1:
+            raise ValueError(f"every must be >= 1, got {every}")
+        if max_per_episode < 1:
+            raise ValueError(f"max_per_episode must be >= 1, got {max_per_episode}")
+        if max_total < 1:
+            raise ValueError(f"max_total must be >= 1, got {max_total}")
+        if seed < 0:
+            raise ValueError(f"seed must be >= 0, got {seed}")
         self.directory = pathlib.Path(directory)
         self.directory.mkdir(parents=True, exist_ok=True)
         self.manifest = self.directory / "manifest.jsonl"
-        self.skip = max(0, skip)
-        self.every = max(1, every)
+        self.skip = skip
+        self.every = every
         self.max_per_episode = max_per_episode
         self.max_total = max_total
         self.noise_bank_path = (
@@ -126,14 +137,37 @@ class ObservationRecorder:
         )
         self.noise_shape = noise_shape
         self.seed = seed
-        self.total = (
-            sum(1 for line in self.manifest.read_text().splitlines() if line.strip())
-            if self.manifest.exists()
-            else 0
-        )
+        self._recorded_ids: set[str] = set()
+        if self.manifest.exists():
+            for line in self.manifest.read_text(encoding="utf-8").splitlines():
+                if not line.strip():
+                    continue
+                entry = json.loads(line)
+                sample_id = entry.get("sample_id")
+                if sample_id is not None:
+                    self._recorded_ids.add(str(sample_id))
+        self.total = len(self._recorded_ids)
         self._episode = None
         self._in_episode = 0
         self._noise: dict[str, np.ndarray] = {}
+
+    def start_episode(self, suite: str, task_id: int, trial_id: int) -> None:
+        """Reset per-episode counters before starting or retrying an episode."""
+        self._episode = (suite, task_id, trial_id)
+        self._in_episode = 0
+
+    def _generate_noise(
+        self, suite: str, task_id: int, trial_id: int, replan: int
+    ) -> np.ndarray:
+        suite_tag = zlib.crc32(str(suite).encode("utf-8")) & 0xFFFFFFFF
+        noise = (
+            np.random.default_rng([self.seed, suite_tag, task_id, trial_id, replan])
+            .standard_normal(self.noise_shape)
+            .astype(np.float32)
+        )
+        if noise.shape != tuple(self.noise_shape) or not np.isfinite(noise).all():
+            raise ValueError("generated noise failed shape/finite validation")
+        return np.ascontiguousarray(noise, dtype=np.float32)
 
     def record(
         self, *, images, state, prompt, suite, task_id, trial_id, replan, action_step
@@ -146,29 +180,27 @@ class ObservationRecorder:
             return None
         if replan < self.skip or (replan - self.skip) % self.every:
             return None
-        if self._in_episode >= self.max_per_episode or self.total >= self.max_total:
+        if self._in_episode >= self.max_per_episode:
             return None
         sample_id = f"mid-{suite}-task{task_id}-trial{trial_id}-replan{replan:04d}"
+        if sample_id in self._recorded_ids:
+            self._in_episode += 1
+            if self.noise_bank_path is not None and self.noise_shape is not None:
+                noise = self._generate_noise(suite, task_id, trial_id, replan)
+                self._noise.setdefault(sample_id, noise)
+                return noise
+            return None
+        if self.total >= self.max_total:
+            return None
         path = write_observation_npz(
             self.directory,
             sample_id,
-            {
-                "observation/image": images[0],
-                "observation/wrist_image": images[1],
-                "observation/state": state,
-                "prompt": prompt,
-            },
+            _observation(images[0], images[1], state, prompt),
         )
         noise = None
         if self.noise_bank_path is not None and self.noise_shape is not None:
-            noise = (
-                np.random.default_rng([self.seed, task_id, trial_id, replan])
-                .standard_normal(self.noise_shape)
-                .astype(np.float32)
-            )
-            if noise.shape != tuple(self.noise_shape) or not np.isfinite(noise).all():
-                raise ValueError("generated noise failed shape/finite validation")
-            self._noise[sample_id] = np.ascontiguousarray(noise, dtype=np.float32)
+            noise = self._generate_noise(suite, task_id, trial_id, replan)
+            self._noise[sample_id] = noise
         entry = {
             "sample_id": sample_id,
             "suite": suite,
@@ -186,11 +218,13 @@ class ObservationRecorder:
             stream.write(json.dumps(entry, sort_keys=True) + "\n")
             stream.flush()
             os.fsync(stream.fileno())
+        self._recorded_ids.add(sample_id)
         self.total += 1
         self._in_episode += 1
         return noise
 
-    def close(self) -> None:
+    def flush_noise_bank(self) -> None:
+        """Persist buffered noise entries atomically, merging any existing bank."""
         if self.noise_bank_path is None or not self._noise:
             return
         # A resumed run must not drop the noise this bank already holds.
@@ -203,8 +237,16 @@ class ObservationRecorder:
         temporary = self.noise_bank_path.with_name(
             self.noise_bank_path.name + ".tmp.npz"
         )
-        np.savez_compressed(temporary, **bank)
-        os.replace(temporary, self.noise_bank_path)
+        try:
+            np.savez_compressed(temporary, **bank)
+            os.replace(temporary, self.noise_bank_path)
+        except BaseException:
+            temporary.unlink(missing_ok=True)
+            raise
+        self._noise.clear()
+
+    def close(self) -> None:
+        self.flush_noise_bank()
 
 
 def _two_finger_state(observation):
@@ -270,6 +312,7 @@ _APXINF_ONLY = (
     "action_horizon",
     "model_seed",
     "warm_start",
+    "dump_noise_bank",
 )
 
 #: Metadata that identifies a contract-pinned engine, recorded in the run identity.
@@ -309,6 +352,8 @@ def run_identity(args: argparse.Namespace, metadata: dict | None = None) -> dict
         "settle_gripper": args.settle_gripper,
         "wait_steps": WAIT_STEPS,
     }
+    if getattr(args, "dump_noise_bank", None) is not None:
+        identity["dump_noise_bank"] = True
     if metadata and "contract_sha256" in metadata:
         identity.update((key, metadata.get(key)) for key in _CONTRACT_IDENTITY)
     return identity
@@ -557,21 +602,21 @@ def load_pi05_libero_policy(
     precision: str,
     model_type: str = "pi05",
     device: str = "cuda:0",
-    action_dim: int = LIBERO_ACTION_DIM,
+    action_dim: int | None = LIBERO_ACTION_DIM,
     image_keys=None,
     state_key=None,
     prompt_key=None,
     tokenizer_path=None,
     norm_stats=None,
-    norm_key: str = "actions",
+    norm_key: str | None = None,
     checkpoint=None,
     calibration=None,
     tactics=None,
-    action_horizon: int = 50,
-    num_views: int = 2,
+    action_horizon: int | None = None,
+    num_views: int | None = None,
     num_flow_steps=None,
     flow_start_time=None,
-    discrete_state: bool = False,
+    discrete_state: bool | None = None,
     seed: int = 0,
 ):
     """Load PI0.5 with the same LIBERO wire and processor contract as eval-libero."""
@@ -584,24 +629,24 @@ def load_pi05_libero_policy(
         "tactics": tactics,
         "tokenizer_path": tokenizer_path,
         "norm_stats": norm_stats,
+        "norm_key": norm_key,
+        "action_horizon": action_horizon,
+        "num_views": num_views,
         "num_flow_steps": num_flow_steps,
         "flow_start_time": flow_start_time,
+        "discrete_state": discrete_state,
     }
     return load_policy(
         model_dir,
         model_type=model_type,
         device=device,
         precision=precision,
-        action_dim=action_dim,
+        action_dim=(action_dim or None),
         image_keys=tuple(image_keys)
         if image_keys is not None
         else convention.image_keys,
         state_key=state_key if state_key is not None else convention.state_key,
         prompt_key=prompt_key if prompt_key is not None else convention.prompt_key,
-        norm_key=norm_key,
-        action_horizon=action_horizon,
-        num_views=num_views,
-        discrete_state=discrete_state,
         seed=seed,
         metadata={"precision": precision, "policy": "libero", "model_type": model_type},
         **{name: value for name, value in optional.items() if value is not None},
@@ -655,7 +700,7 @@ class WebsocketBackend:
         self, base, wrist, state, prompt, noise=None
     ) -> tuple[np.ndarray, np.ndarray | None, dict]:
         if noise is not None:
-            raise RuntimeError("warm-start noise requires --backend in-process")
+            raise RuntimeError("explicit noise injection requires --backend in-process")
         response = self._client.infer(_observation(base, wrist, state, prompt))
         actions = np.asarray(response["actions"], dtype=np.float32)
         # Only OpenPI-contract keys ride the wire; ``policy_timing`` /
@@ -744,7 +789,7 @@ class InProcessBackend:
                 num_views=args.num_views,
                 num_flow_steps=args.num_flow_steps,
                 flow_start_time=args.flow_start_time,
-                discrete_state=bool(args.discrete_state),
+                discrete_state=args.discrete_state,
                 seed=args.model_seed if args.model_seed is not None else args.seed,
             )
         else:
@@ -1125,15 +1170,27 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--dump-every", type=int, default=1, help="save every Nth replan after the skip"
     )
-    parser.add_argument("--dump-max-per-episode", type=int, default=5)
-    parser.add_argument("--dump-max-total", type=int, default=50)
+    parser.add_argument(
+        "--dump-max-per-episode",
+        type=int,
+        default=5,
+        help="maximum mid-rollout frames dumped per episode (default: 5)",
+    )
+    parser.add_argument(
+        "--dump-max-total",
+        type=int,
+        default=50,
+        help="maximum mid-rollout frames dumped across the entire run (default: 50)",
+    )
     parser.add_argument(
         "--dump-noise-bank",
         type=pathlib.Path,
         default=None,
         help="drive dumped chunks with [horizon, dim] noise derived from "
-        "(seed, task, trial, replan) and save it; such a run is not numerically "
-        "comparable to one without this flag",
+        "(seed, suite, task, trial, replan) and save it (requires "
+        "--dump-observations and --backend in-process; incompatible with "
+        "--warm-start); such a run is not numerically comparable to one "
+        "without this flag",
     )
     parser.add_argument("--results-jsonl", required=True, type=pathlib.Path)
     parser.add_argument("--summary-json", required=True, type=pathlib.Path)
@@ -1310,6 +1367,27 @@ def parse_args(argv=None) -> argparse.Namespace:
         parser.error("--max-steps must be positive")
     if args.trials_per_task <= 0 or args.trials_per_task > 50:
         parser.error("--trials-per-task must be in 1..=50")
+    if args.dump_noise_bank is not None:
+        if args.dump_observations is None:
+            parser.error("--dump-noise-bank requires --dump-observations")
+        if args.backend != "in-process":
+            parser.error("--dump-noise-bank requires --backend in-process")
+        if args.warm_start:
+            parser.error(
+                "--dump-noise-bank cannot be combined with --warm-start: both own the "
+                "chunk noise, and the recorder would silently replace the warm-start one"
+            )
+        if args.seed < 0:
+            parser.error("--seed must be >= 0 when --dump-noise-bank is enabled")
+    if args.dump_observations is not None:
+        if args.dump_skip < 0:
+            parser.error("--dump-skip must be >= 0")
+        if args.dump_every < 1:
+            parser.error("--dump-every must be >= 1")
+        if args.dump_max_per_episode < 1:
+            parser.error("--dump-max-per-episode must be >= 1")
+        if args.dump_max_total < 1:
+            parser.error("--dump-max-total must be >= 1")
     return args
 
 
@@ -1337,14 +1415,6 @@ def resolve_task_ids(spec: str, n_tasks: int, suite: str) -> list[int]:
 
 def main(argv=None) -> None:
     args = parse_args(argv)
-    if args.dump_noise_bank is not None:
-        if args.dump_observations is None:
-            raise ValueError("--dump-noise-bank requires --dump-observations")
-        if args.warm_start:
-            raise ValueError(
-                "--dump-noise-bank cannot be combined with --warm-start: both own the "
-                "chunk noise, and the recorder would silently replace the warm-start one"
-            )
     transport = "openpi_websocket" if args.backend == "websocket" else "in_process_api"
 
     from libero.libero import benchmark
@@ -1422,6 +1492,8 @@ def main(argv=None) -> None:
                     for trial_id in pending:
                         for attempt in range(1, args.max_attempts + 1):
                             try:
+                                if recorder is not None:
+                                    recorder.start_episode(name, task_id, trial_id)
                                 record = run_episode(
                                     env,
                                     initial_states[trial_id],
@@ -1450,6 +1522,8 @@ def main(argv=None) -> None:
                                 record["precision"] = args.precision
                                 record["identity"] = identity
                                 append_record(args.results_jsonl, record)
+                                if recorder is not None:
+                                    recorder.flush_noise_bank()
                                 ledger[(name, task_id, trial_id)] = record
                                 write_summary(
                                     args.summary_json,

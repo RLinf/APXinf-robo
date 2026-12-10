@@ -582,6 +582,50 @@ That is the published protocol: all 10 LIBERO-10 tasks x 50 episodes at seed 7
 - Runs are resumable: completed task/trial rows in the JSONL ledger are skipped,
   and the summary reports success rate alongside per-segment latency.
 
+### Precision comparison and mid-rollout capture
+
+To compare two precisions (for example `bf16` vs `int8_dynamic` or `fp8_static`)
+on identical mid-rollout LIBERO frames and saved latent noise:
+
+1. Capture mid-rollout observations and their paired `[horizon, model_action_dim]`
+   noise bank during an in-process rollout (`--dump-noise-bank` requires
+   `--dump-observations` and `--backend in-process`, and cannot be combined with
+   `--warm-start`):
+
+```bash
+apxinf-robo eval-libero --backend in-process --model-dir <path-to-model> \
+  --norm-stats <path-to-model>/norm_stats.json \
+  --precision bf16 --suite libero_10 --tasks 0 --trials-per-task 1 \
+  --dump-observations runs/obs_50 --dump-noise-bank runs/saved_noise.npz \
+  --results-jsonl runs/dump_results.jsonl --summary-json runs/dump_summary.json
+```
+
+2. Run strict paired inference across two report precision labels (`bf16`,
+   `int8_dynamic` -> engine `int8`, `fp8_static` -> engine `fp8`), or pass
+   `--precisions bf16,bf16 --repeatability-max-abs 1e-4` for same-precision
+   repeatability:
+
+```bash
+python scripts/compare_pi05_precision.py run \
+  --model-dir <path-to-model> --norm-stats <path-to-model>/norm_stats.json \
+  --observations runs/obs_50 --noise runs/saved_noise.npz \
+  --sample-ids mid-libero_10-task0-trial0-replan0002 \
+  --precisions bf16,int8_dynamic --max-prefix-mae 0.05 --out runs/paired
+```
+
+3. Compare two already-exported `.npz` bundles offline on CPU without a GPU or
+   `apxinf`:
+
+```bash
+python scripts/compare_pi05_precision.py compare \
+  --baseline runs/paired/baseline_bf16.npz \
+  --candidate runs/paired/candidate_int8_dynamic.npz \
+  --max-prefix-mae 0.05 --out runs/offline_cmp
+```
+
+Exit codes for `scripts/compare_pi05_precision.py`: `0` passed, `1` contract or
+data error, `2` inference error, `3` accuracy or repeatability gate failed.
+
 
 ## Benchmark
 

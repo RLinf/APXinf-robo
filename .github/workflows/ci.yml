@@ -26,7 +26,8 @@ jobs:
           tests/test_protocol.py tests/test_import_without_apxinf.py
           tests/test_transformed_policy.py tests/test_robot_golden.py
           tests/test_yam_steps.py tests/test_dual_franka_steps.py
-          tests/test_preset_registry.py
+          tests/test_preset_registry.py tests/test_precision_compare.py
+          tests/test_eval_libero_mid_dump.py
 
   apxinf-engine:
     # ApxInf's pure-Python front end, without apx_drobotics. The robot transforms are held

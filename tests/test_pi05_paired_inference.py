@@ -15,6 +15,7 @@ from pathlib import Path
 
 import numpy as np
 import pytest
+from _require import needs_apxinf
 
 from apxinf_robo.cli import eval_libero
 from apxinf_robo.precision_compare import (
@@ -143,8 +144,6 @@ def test_checkpoint_loading_arguments(tmp_path: Path, monkeypatch) -> None:
     )
     assert captured["precision"] == "int8"
     assert captured["action_dim"] == 7
-    assert captured["action_horizon"] == 50
-    assert captured["num_views"] == 2
     assert captured["image_keys"] == (
         "observation/image",
         "observation/wrist_image",
@@ -154,24 +153,48 @@ def test_checkpoint_loading_arguments(tmp_path: Path, monkeypatch) -> None:
     assert captured["tokenizer_path"] == tokenizer
     assert captured["norm_stats"] == stats
     assert captured["seed"] == 11
-    assert "calibration" not in captured
-    assert "tactics" not in captured
-    assert "num_flow_steps" not in captured
-    assert "flow_start_time" not in captured
+    for omitted in (
+        "norm_key",
+        "action_horizon",
+        "num_views",
+        "discrete_state",
+        "calibration",
+        "tactics",
+        "num_flow_steps",
+        "flow_start_time",
+    ):
+        assert omitted not in captured
+
+    captured.clear()
+    eval_libero.load_pi05_libero_policy(
+        model,
+        precision="bf16",
+        action_dim=0,
+        norm_key="actions",
+        action_horizon=50,
+        num_views=2,
+        discrete_state=False,
+    )
+    assert captured["action_dim"] is None
+    assert captured["norm_key"] == "actions"
+    assert captured["action_horizon"] == 50
+    assert captured["num_views"] == 2
+    assert captured["discrete_state"] is False
 
 
+@needs_apxinf
 def test_normalization_fail_closed(tmp_path: Path) -> None:
-    pytest.importorskip("apxinf.checkpoints")
     model, _, _, stats = _write_assets(tmp_path)
     stats.unlink()
     with pytest.raises(ContractError, match="identity passthrough"):
         checkpoint_manifest(model)
 
 
+@needs_apxinf
 def test_tokenizer_identity(tmp_path: Path) -> None:
-    pytest.importorskip("apxinf.checkpoints")
     model, _, tokenizer, _ = _write_assets(tmp_path)
     manifest = checkpoint_manifest(model)
+    assert manifest["norm_stats_path"] == str((model / "norm_stats.json").resolve())
     assert manifest["files"]["tokenizer"]["path"] == str(tokenizer.resolve())
     assert (
         manifest["files"]["tokenizer"]["sha256"]
@@ -179,7 +202,57 @@ def test_tokenizer_identity(tmp_path: Path) -> None:
     )
 
 
-def test_noise_shape(tmp_path: Path) -> None:
+@needs_apxinf
+def test_lerobot_sidecar_normalization_keeps_norm_stats_path_none(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """LeRobot .safetensors processor sidecars are hashed but not passed as --norm-stats."""
+    model, _, _, stats = _write_assets(tmp_path)
+    stats.unlink()
+    sidecar = model / "policy_postprocessor_step_0_unnormalizer_processor.safetensors"
+    sidecar.write_bytes(b"fake-safetensors-sidecar")
+
+    from dataclasses import replace
+
+    from apxinf.checkpoints import (
+        NormalizationPlan,
+        TransformSpec,
+    )
+
+    real_detect = __import__(
+        "apxinf.checkpoints", fromlist=["detect_checkpoint"]
+    ).detect_checkpoint
+
+    def fake_detect(model_dir, **kwargs):
+        layout = real_detect(model_dir, **kwargs)
+        action_norm = TransformSpec(
+            feature_key="action",
+            mode="mean_std",
+            width=7,
+            eps=1e-8,
+            values={"mean": (0.0,) * 7, "std": (1.0,) * 7},
+            source=str(sidecar),
+        )
+        return replace(
+            layout,
+            norm_stats=None,
+            normalization=NormalizationPlan(
+                state=None if layout.normalization is None else layout.normalization.state,
+                action=action_norm,
+            ),
+        )
+
+    monkeypatch.setattr("apxinf.checkpoints.detect_checkpoint", fake_detect)
+    manifest = checkpoint_manifest(model)
+    assert manifest["norm_stats_path"] is None
+    assert manifest["files"]["normalization"]["path"] == str(sidecar.resolve())
+    assert (
+        manifest["files"]["normalization"]["sha256"]
+        == hashlib.sha256(sidecar.read_bytes()).hexdigest()
+    )
+
+
+def test_noise_shape() -> None:
     with pytest.raises(ContractError, match="noise shape"):
         validate_noise(
             np.zeros((50, 7), dtype=np.float32), horizon=50, model_action_dim=32
@@ -376,25 +449,26 @@ def _compare_cli():
         "compare_cli", repo / "scripts" / "compare_pi05_precision.py"
     )
     module = importlib.util.module_from_spec(spec)
+    sys.modules["compare_cli"] = module
     spec.loader.exec_module(module)
     return module
 
 
+@needs_apxinf
 def test_run_command_pairs_fake_policies(tmp_path: Path, monkeypatch) -> None:
-    pytest.importorskip("apxinf.checkpoints")
     cli = _compare_cli()
     model, _, tokenizer, stats = _write_assets(tmp_path)
     observations, bank = _write_pair(tmp_path)
 
     class FakePolicy:
-        def __init__(self, label):
+        def __init__(self, label, *, bad_metadata: bool = False):
             self.label = label
             self.metadata = {
                 "model_type": "pi05",
                 "action_horizon": 50,
                 "model_action_dim": 32,
                 "action_dim": 7,
-                "model_variant": label,
+                "model_variant": "wrong_variant" if bad_metadata else label,
                 "normalization": {"action": "mean_std/resolved"},
             }
 
@@ -416,7 +490,9 @@ def test_run_command_pairs_fake_policies(tmp_path: Path, monkeypatch) -> None:
         return FakePolicy(label)
 
     monkeypatch.setattr(eval_libero, "load_pi05_libero_policy", fake_load)
-    monkeypatch.setattr(cli, "_runtime_manifest", lambda: {"python": "test"})
+    monkeypatch.setattr(
+        cli, "_runtime_manifest", lambda *_args, **_kwargs: {"python": "test"}
+    )
     parser = cli.build_parser()
     common = [
         "run",
@@ -450,6 +526,21 @@ def test_run_command_pairs_fake_policies(tmp_path: Path, monkeypatch) -> None:
         "executed_prefix"
     ]["mae"] == pytest.approx(3.0 / 7.0 * 0.125)
 
+    # Passing a .json file path to --out writes bundles into its parent directory.
+    json_out = tmp_path / "json_target" / "custom_report.json"
+    paired_json = parser.parse_args(
+        [
+            *common,
+            "--precisions",
+            "bf16,int8_dynamic",
+            "--out",
+            str(json_out),
+        ]
+    )
+    assert cli.cmd_run(paired_json) == cli.EXIT_OK
+    assert json_out.is_file()
+    assert (json_out.parent / "baseline_bf16.npz").is_file()
+
     repeated = parser.parse_args(
         [
             *common,
@@ -464,6 +555,37 @@ def test_run_command_pairs_fake_policies(tmp_path: Path, monkeypatch) -> None:
     assert cli.cmd_run(repeated) == cli.EXIT_OK
     repeated_report = json.loads((tmp_path / "repeated" / "report.json").read_text())
     assert repeated_report["repeatability"]["max_abs"] == 0.0
+
+    # Non-finite repeatability bound is rejected as a contract failure.
+    nan_repeat = parser.parse_args(
+        [
+            *common,
+            "--precisions",
+            "bf16,bf16",
+            "--repeatability-max-abs",
+            "nan",
+            "--out",
+            str(tmp_path / "nan_repeat"),
+        ]
+    )
+    assert cli.cmd_run(nan_repeat) == cli.EXIT_CONTRACT
+
+    # Metadata contract mismatch during inference returns EXIT_CONTRACT, not EXIT_INFER.
+    monkeypatch.setattr(
+        eval_libero,
+        "load_pi05_libero_policy",
+        lambda model_dir, **kwargs: FakePolicy("bf16", bad_metadata=True),
+    )
+    bad_meta = parser.parse_args(
+        [
+            *common,
+            "--precisions",
+            "bf16,int8_dynamic",
+            "--out",
+            str(tmp_path / "bad_meta"),
+        ]
+    )
+    assert cli.cmd_run(bad_meta) == cli.EXIT_CONTRACT
 
 
 def test_mid_dump_uses_model_action_dim() -> None:

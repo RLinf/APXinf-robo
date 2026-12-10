@@ -203,11 +203,19 @@ def write_observation_npz(
     """
     output_dir.mkdir(parents=True, exist_ok=True)
     path = output_dir / f"{sample_id}.npz"
-    temporary = path.with_name(path.name + ".tmp.npz")
+    temporary = path.with_name(path.name + ".tmp")
     # A str prompt becomes a 0-d unicode array, which is what the engine's
     # loader unwraps back into a str via ``ndarray.item()``.
-    np.savez(temporary, **{name: np.asarray(value) for name, value in observation.items()})
-    os.replace(temporary, path)
+    try:
+        with temporary.open("wb") as handle:
+            np.savez(
+                handle,
+                **{name: np.asarray(value) for name, value in observation.items()},
+            )
+        os.replace(temporary, path)
+    except BaseException:
+        temporary.unlink(missing_ok=True)
+        raise
     return path
 
 
