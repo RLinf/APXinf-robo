@@ -7,12 +7,14 @@ they do not claim real-checkpoint or CUDA execution.
 
 from __future__ import annotations
 
+import gc
 import hashlib
 import importlib.util
 import json
 import pickle
 import struct
 import sys
+import weakref
 import zipfile
 from pathlib import Path
 
@@ -329,7 +331,9 @@ def test_lerobot_sidecar_normalization_keeps_norm_stats_path_none(
 @needs_apxinf
 def test_openpi_pytorch_manifest_ignores_stray_config_and_missing_tokenizer_raises_contract_error(
     tmp_path: Path,
+    monkeypatch,
 ) -> None:
+    monkeypatch.delenv("APXINF_TOKENIZER", raising=False)
     model = tmp_path / "openpi_model"
     model.mkdir()
     (model / "model.safetensors").write_bytes(b"tiny-openpi")
@@ -769,3 +773,342 @@ def test_mid_dump_uses_model_action_dim() -> None:
     assert eval_libero._dump_noise_shape(metadata) == (50, 32)
     with pytest.raises(ValueError, match="model_action_dim"):
         eval_libero._dump_noise_shape({"action_horizon": 50, "action_dim": 7})
+
+
+@needs_apxinf
+def test_checkpoint_manifest_supports_native_flat_mean_std_state_and_sliced_32d_actions(
+    tmp_path: Path,
+    monkeypatch,
+) -> None:
+    monkeypatch.delenv("APXINF_TOKENIZER", raising=False)
+    # 1) Native flat directory (no config.json, no metadata.pt),
+    # 2) mean/std-only state stats (valid when discrete_state=False),
+    # 3) 32-dim action stats sliced to valid_action_dim=7.
+    flat = tmp_path / "native_flat"
+    flat.mkdir()
+    (flat / "model.safetensors").write_bytes(b"weights")
+    (flat / "tokenizer.model").write_bytes(b"tokenizer")
+    (flat / "norm_stats.json").write_text(
+        json.dumps(
+            {
+                "norm_stats": {
+                    "state": {"mean": [0.0] * 8, "std": [1.0] * 8},
+                    "actions": {
+                        "q01": [-1.0] * 32,
+                        "q99": [1.0] * 32,
+                        "mean": [0.0] * 32,
+                        "std": [1.0] * 32,
+                    },
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+    manifest = checkpoint_manifest(flat, discrete_state=False, valid_action_dim=7)
+    assert manifest["layout"] == "native"
+    assert manifest["action_horizon"] == 50
+    assert manifest["model_action_dim"] == 32
+    assert manifest["valid_action_dim"] == 7
+    assert manifest["action_stats_width"] == 32
+
+    # Native directory with architecture-only config.json also passes.
+    (flat / "config.json").write_text(
+        json.dumps(
+            {
+                "action_dim": 32,
+                "action_horizon": 50,
+                "paligemma_variant": "gemma_2b",
+            }
+        ),
+        encoding="utf-8",
+    )
+    native_cfg = checkpoint_manifest(flat, discrete_state=False, valid_action_dim=7)
+    assert native_cfg["layout"] == "native"
+    assert "config" in native_cfg["files"]
+
+    # Too-narrow action stats (< valid_action_dim) still fail closed.
+    narrow = tmp_path / "narrow"
+    narrow.mkdir()
+    (narrow / "model.safetensors").write_bytes(b"weights")
+    (narrow / "tokenizer.model").write_bytes(b"tokenizer")
+    (narrow / "norm_stats.json").write_text(
+        json.dumps(
+            {
+                "norm_stats": {
+                    "actions": {"q01": [-1.0] * 6, "q99": [1.0] * 6},
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+    with pytest.raises(ContractError, match="action normalization width 6"):
+        checkpoint_manifest(narrow, discrete_state=False, valid_action_dim=7)
+
+
+def test_load_paired_samples_checks_manifest_hashes_and_executed_steps(
+    tmp_path: Path,
+) -> None:
+    obs_dir = tmp_path / "captured"
+    bank_path = tmp_path / "noise.npz"
+    recorder = eval_libero.ObservationRecorder(
+        obs_dir,
+        skip=0,
+        every=1,
+        max_total=4,
+        noise_bank=bank_path,
+        noise_shape=(50, 32),
+        seed=7,
+    )
+    images = (
+        np.zeros((8, 8, 3), dtype=np.uint8),
+        np.ones((8, 8, 3), dtype=np.uint8),
+    )
+    state = np.arange(7, dtype=np.float32)
+    recorder.record(
+        images=images,
+        state=state,
+        prompt="pick up the bowl",
+        suite="libero_10",
+        task_id=0,
+        trial_id=0,
+        replan=0,
+        action_step=0,
+        replan_steps=10,
+        executed_steps=10,
+    )
+    recorder.record(
+        images=images,
+        state=state,
+        prompt="pick up the bowl",
+        suite="libero_10",
+        task_id=0,
+        trial_id=0,
+        replan=1,
+        action_step=10,
+        replan_steps=10,
+        executed_steps=3,
+    )
+    recorder.close()
+    s0 = "mid-libero_10-task0-trial0-replan0000"
+    s1 = "mid-libero_10-task0-trial0-replan0001"
+    common = {
+        "image_keys": ("observation/image", "observation/wrist_image"),
+        "state_key": "observation/state",
+        "prompt_key": "prompt",
+        "state_dim": 7,
+        "horizon": 50,
+        "model_action_dim": 32,
+    }
+
+    # executed_prefix=5 rejects sample executed for 10 steps so steps 6-10 cannot be hidden.
+    with pytest.raises(ContractError, match="exceeding --executed-prefix 5"):
+        load_paired_samples(obs_dir, bank_path, [s0], executed_prefix=5, **common)
+
+    # Matching executed_prefix=10 succeeds and carries executed_steps metadata.
+    loaded = load_paired_samples(obs_dir, bank_path, [s0, s1], executed_prefix=10, **common)
+    assert [(item.executed_steps, item.replan_steps) for item in loaded] == [
+        (10, 10),
+        (3, 10),
+    ]
+
+    # Tampering noise bank entry fails against manifest noise_sha256.
+    bad_bank = tmp_path / "tampered_noise.npz"
+    with np.load(bank_path, allow_pickle=False) as orig:
+        payload = {k: np.array(orig[k]) for k in orig.files}
+    payload[s0] = payload[s0] + np.float32(1.0)
+    np.savez(bad_bank, **payload)
+    with pytest.raises(ContractError, match="disagrees with capture manifest"):
+        load_paired_samples(obs_dir, bad_bank, [s0], executed_prefix=10, **common)
+
+    # Tampering observation file fails against manifest sha256.
+    np.savez(
+        obs_dir / f"{s0}.npz",
+        **{
+            "observation/image": np.full((8, 8, 3), 9, dtype=np.uint8),
+            "observation/wrist_image": np.ones((8, 8, 3), dtype=np.uint8),
+            "observation/state": state,
+            "prompt": np.asarray("pick up the bowl"),
+        },
+    )
+    with pytest.raises(ContractError, match="disagrees with capture manifest"):
+        load_paired_samples(obs_dir, bank_path, [s0], executed_prefix=10, **common)
+
+
+@needs_apxinf
+def test_interrupted_rerun_preserves_prior_bundles_and_releases_baseline_before_candidate(
+    tmp_path: Path, monkeypatch
+) -> None:
+    cli = _compare_cli()
+    model, _, tokenizer, stats = _write_assets(tmp_path)
+    observations, bank = _write_pair(tmp_path)
+    cal_file = model / "calibration.json"
+    cal_file.write_text('{"schema": "test-cal"}\n', encoding="utf-8")
+    tactics_file = model / "tactics.json"
+    tactics_file.write_text('{"schema": "test-tactics"}\n', encoding="utf-8")
+
+    baseline_refs: list[weakref.ReferenceType] = []
+    baseline_alive_at_candidate_load: list[bool] = []
+    state = {"phase": "run1"}
+
+    class TrackedPolicy:
+        def __init__(self, label: str, action_value: float):
+            self.label = label
+            self.action_value = action_value
+            self.metadata = {
+                "model_type": "pi05",
+                "action_horizon": 50,
+                "model_action_dim": 32,
+                "action_dim": 7,
+                "model_variant": label,
+                "normalization": {"action": "quantile/resolved"},
+            }
+
+        def infer(self, observation, noise=None):
+            actions = np.full((50, 7), self.action_value, dtype=np.float32)
+            return {
+                "actions": actions,
+                "normalized_actions": np.zeros((50, 32), dtype=np.float32),
+                "noise": noise.copy(),
+            }
+
+        def close(self):
+            pass
+
+    def fake_load(model_dir, **kwargs):
+        precision = kwargs["precision"]
+        if precision == "bf16":
+            value = 0.0 if state["phase"] == "run1" else 1.0
+            policy = TrackedPolicy("bf16", value)
+            baseline_refs.append(weakref.ref(policy))
+            return policy
+        gc.collect()
+        baseline_alive_at_candidate_load.append(baseline_refs[-1]() is not None)
+        if state["phase"] == "run2_fail_candidate":
+            raise RuntimeError("simulated candidate OOM")
+        label = {"int8": "int8_dynamic", "fp8": "fp8_static"}[precision]
+        return TrackedPolicy(label, 1.0)
+
+    monkeypatch.setattr(eval_libero, "load_pi05_libero_policy", fake_load)
+    monkeypatch.setattr(
+        cli, "_runtime_manifest", lambda *_args, **_kwargs: {"python": "test"}
+    )
+
+    out_dir = tmp_path / "paired_out"
+    run_argv = [
+        "run",
+        "--model-dir",
+        str(model),
+        "--observations",
+        str(observations),
+        "--sample-ids",
+        "s0",
+        "--noise",
+        str(bank),
+        "--tokenizer",
+        str(tokenizer),
+        "--norm-stats",
+        str(stats),
+        "--precisions",
+        "bf16,fp8_static",
+        "--max-prefix-mae",
+        "0.0",
+        "--out",
+        str(out_dir),
+    ]
+    # Run 1: baseline=0, candidate=1 -> fails gate with exit 3, releases baseline before candidate load.
+    assert cli.main(run_argv) == cli.EXIT_GATE
+    assert baseline_alive_at_candidate_load == [False]
+    report1 = json.loads((out_dir / "report.json").read_text(encoding="utf-8"))
+    run1_id = report1["pairing"]["run_id"]
+    assert run1_id
+    # Auto-discovered calibration.json (for fp8_static) and tactics.json carry SHA-256 digests.
+    resolved = report1["pairing"]["resolved_assets"]
+    assert resolved["baseline"]["calibration"] is None
+    assert resolved["candidate"]["calibration"]["source"] == "checkpoint_dir"
+    assert (
+        resolved["candidate"]["calibration"]["sha256"]
+        == hashlib.sha256(cal_file.read_bytes()).hexdigest()
+    )
+    assert resolved["candidate"]["tactics"]["source"] == "checkpoint_dir"
+    assert (
+        resolved["candidate"]["tactics"]["sha256"]
+        == hashlib.sha256(tactics_file.read_bytes()).hexdigest()
+    )
+
+    # Run 2 (same --out): baseline changes to 1.0, candidate fails to load -> exit 2.
+    # Prior baseline bundle MUST NOT be overwritten, so offline compare still exits 3.
+    state["phase"] = "run2_fail_candidate"
+    assert cli.main(run_argv) == cli.EXIT_INFER
+    assert baseline_alive_at_candidate_load == [False, False]
+    offline_exit = cli.main(
+        [
+            "compare",
+            "--baseline",
+            str(out_dir / "baseline_bf16.npz"),
+            "--candidate",
+            str(out_dir / "candidate_fp8_static.npz"),
+            "--baseline-precision",
+            "bf16",
+            "--candidate-precision",
+            "fp8_static",
+            "--max-prefix-mae",
+            "0.0",
+            "--out",
+            str(tmp_path / "offline_after_fail"),
+        ]
+    )
+    assert offline_exit == cli.EXIT_GATE
+
+    # Run 3 to a separate directory with explicit --calibration / --tactics produces
+    # a new run_id and hashes the explicit assets; mixing bundles across runs fails with exit 1.
+    explicit_cal = tmp_path / "explicit_cal.json"
+    explicit_cal.write_text('{"schema": "explicit-cal"}\n', encoding="utf-8")
+    explicit_tactics = tmp_path / "explicit_tactics.json"
+    explicit_tactics.write_text('{"schema": "explicit-tactics"}\n', encoding="utf-8")
+    state["phase"] = "run3"
+    out_dir3 = tmp_path / "paired_out3"
+    assert (
+        cli.main(
+            [
+                *run_argv[:-1],
+                str(out_dir3),
+                "--calibration",
+                str(explicit_cal),
+                "--tactics",
+                str(explicit_tactics),
+            ]
+        )
+        == cli.EXIT_OK
+    )
+    report3 = json.loads((out_dir3 / "report.json").read_text(encoding="utf-8"))
+    resolved3 = report3["pairing"]["resolved_assets"]["candidate"]
+    assert resolved3["calibration"]["source"] == "explicit"
+    assert (
+        resolved3["calibration"]["sha256"]
+        == hashlib.sha256(explicit_cal.read_bytes()).hexdigest()
+    )
+    assert resolved3["tactics"]["source"] == "explicit"
+    assert (
+        resolved3["tactics"]["sha256"]
+        == hashlib.sha256(explicit_tactics.read_bytes()).hexdigest()
+    )
+    assert (
+        cli.main(
+            [
+                "compare",
+                "--baseline",
+                str(out_dir3 / "baseline_bf16.npz"),
+                "--candidate",
+                str(out_dir / "candidate_fp8_static.npz"),
+                "--baseline-precision",
+                "bf16",
+                "--candidate-precision",
+                "fp8_static",
+                "--max-prefix-mae",
+                "0.0",
+                "--out",
+                str(tmp_path / "mixed_runs"),
+            ]
+        )
+        == cli.EXIT_CONTRACT
+    )

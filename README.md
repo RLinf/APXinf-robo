@@ -630,20 +630,36 @@ Prerequisites and notes:
 
 - **Tokenizer & quantization assets**: place `tokenizer.model` (or
   `paligemma_tokenizer.model`) in `<path-to-model>` or pass `--tokenizer` /
-  `APXINF_TOKENIZER`; `fp8_static` additionally requires `--calibration`
-  (Thor/SM110+ only).
-- **Sample IDs & outputs**: discover captured IDs from
-  `runs/obs_50/manifest.jsonl`. `run --out runs/paired` writes `report.json`
-  alongside `baseline_<label>.npz` and `candidate_<label>.npz`.
+  `APXINF_TOKENIZER`; `fp8_static` uses `--calibration` or auto-discovered
+  `<path-to-model>/calibration.json` (Thor/SM110+ only). Resolved `calibration`
+  and `tactics` assets (with SHA-256 digests) are recorded under
+  `pairing.resolved_assets` in `report.json`.
+- **Sample IDs, executed prefix & atomic bundle pairing**: discover captured IDs
+  from `runs/obs_50/manifest.jsonl`, which records each chunk's `replan_steps`
+  and actual `executed_steps` (including early termination). Both `run` and
+  `compare` fail closed if a sample's recorded `executed_steps` exceeds
+  `--executed-prefix`, and `report.json` lists shortened chunks where
+  `executed_steps < executed_prefix`. For existing captures without
+  `executed_steps`, pass `--executed-prefix` matching `--replan-steps`
+  explicitly and account for shortened chunks. `run --out runs/paired` stages
+  and publishes `baseline_<label>.npz`, `candidate_<label>.npz`, and
+  `report.json` together with a shared `run_id` only after both precisions
+  finish; offline `compare` refuses bundles whose `run_id` values disagree.
 - **Matching horizon & precision labels**: `--horizon` defaults to `50` and must
   match the captured noise bank (for example pass `--horizon 10` if you captured
   with `--action-horizon 10`). For offline `compare`, pass `--baseline-precision`
   and `--candidate-precision` whenever comparing labels other than the default
   `bf16` vs `int8_dynamic`.
-- **v1 scope & ledger isolation**: paired inference currently targets `pi05`
-  with `discrete_state=False`; `--dump-noise-bank` is ApxInf-only and tags
-  `results.jsonl` (`dump_noise_bank: true`) so noise-injected dumps cannot be
-  mixed into standard evaluation ledgers.
+- **Scope of engine support & ledger isolation**: offline `compare` is
+  engine-agnostic and consumes compatible `.npz` action bundles from any
+  backend. Online paired `run` is ApxInf PI0.5-specific (with
+  `discrete_state=False`): it relies on ApxInf PI0.5 outputs
+  (`normalized_actions` and echoed `noise`) to verify identical latent noise and
+  compare normalized actions; those diagnostics stay local to the paired PI0.5
+  tool rather than extending the shared `Policy` contract. `--dump-noise-bank`
+  is ApxInf-only and tags `results.jsonl` (`dump_noise_bank: true` plus stride
+  and cap settings) so noise-injected dumps cannot be mixed with standard or
+  legacy evaluation ledgers.
 
 
 ## Benchmark

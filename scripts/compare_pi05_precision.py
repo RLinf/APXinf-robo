@@ -24,13 +24,17 @@ error, 2 inference failure, 3 gate failed.
 from __future__ import annotations
 
 import argparse
+import gc
 import importlib.metadata
 import json
 import math
+import os
 import platform
 import subprocess
 import sys
+import uuid
 import zipfile
+from collections.abc import Mapping, Sequence
 from pathlib import Path
 
 import numpy as np
@@ -100,7 +104,12 @@ def _validate_max_prefix_mae(value: float | None, command: str) -> int | None:
     return None
 
 
-def _finish(report: dict, args: argparse.Namespace) -> int:
+def _finish(
+    report: dict,
+    args: argparse.Namespace,
+    *,
+    staged_bundles: Sequence[tuple[Path, Path]] = (),
+) -> int:
     gate = evaluate_gates(
         report,
         max_prefix_mae=args.max_prefix_mae,
@@ -133,15 +142,36 @@ def _finish(report: dict, args: argparse.Namespace) -> int:
             gate["status"] = "failed"
     report["gates"] = gate
     out = Path(args.out)
-    write_report(report, out / "report.json" if out.suffix != ".json" else out)
-    prefix = report["domains"].get(report["metric_domain"]) or {}
+    report_target = out / "report.json" if out.suffix != ".json" else out
+    if staged_bundles:
+        report_target.parent.mkdir(parents=True, exist_ok=True)
+        report_tmp = report_target.with_name(
+            f".{report_target.name}.{uuid.uuid4().hex}.tmp"
+        )
+        try:
+            report_tmp.write_text(
+                json.dumps(report, indent=2, allow_nan=False) + "\n", encoding="utf-8"
+            )
+            for tmp_path, final_path in staged_bundles:
+                final_path.parent.mkdir(parents=True, exist_ok=True)
+                os.replace(tmp_path, final_path)
+            os.replace(report_tmp, report_target)
+        except BaseException:
+            report_tmp.unlink(missing_ok=True)
+            for tmp_path, _ in staged_bundles:
+                tmp_path.unlink(missing_ok=True)
+            raise
+    else:
+        write_report(report, report_target)
+    summary_domain = gate.get("domain") or report["metric_domain"]
+    prefix = report["domains"].get(summary_domain) or {}
     mae = prefix.get("slices", {}).get("executed_prefix", {}).get("mae")
     gripper = (report.get("gripper") or {}).get("slices", {}).get("executed_prefix", {})
     print(
         json.dumps(
             {
                 "status": report["status"],
-                "metric_domain": report["metric_domain"],
+                "metric_domain": summary_domain,
                 "prefix_mae": mae,
                 "gripper_disagreement_rate": gripper.get("disagreement_rate"),
                 "gate": gate,
@@ -161,7 +191,14 @@ def cmd_compare(args: argparse.Namespace) -> int:
         baseline = load_bundle(args.baseline)
         candidate = load_bundle(args.candidate)
         report = compare_outputs(baseline, candidate, contract)
-    except (ContractError, ValueError, KeyError, OSError, zipfile.BadZipFile) as error:
+    except (
+        ContractError,
+        ValueError,
+        KeyError,
+        OSError,
+        EOFError,
+        zipfile.BadZipFile,
+    ) as error:
         print(f"compare: {error}", file=sys.stderr)
         return EXIT_CONTRACT
     report["environment"] = environment_manifest([args.baseline, args.candidate])
@@ -277,6 +314,208 @@ def _runtime_manifest(device: str | None = None) -> dict:
     return manifest
 
 
+def _release_gpu_memory() -> None:
+    """Release policy references and cached CUDA memory before loading the next precision."""
+    gc.collect()
+    torch_mod = sys.modules.get("torch")
+    if torch_mod is not None:
+        cuda = getattr(torch_mod, "cuda", None)
+        is_available = getattr(cuda, "is_available", None)
+        empty_cache = getattr(cuda, "empty_cache", None)
+        if callable(is_available) and callable(empty_cache) and is_available():
+            empty_cache()
+
+
+def _file_audit_entry(path: str | Path, *, source: str) -> dict:
+    candidate = Path(path)
+    if candidate.is_file():
+        return {
+            "source": source,
+            "path": str(candidate.resolve()),
+            "bytes": candidate.stat().st_size,
+            "sha256": sha256_file(candidate),
+        }
+    return {
+        "source": source,
+        "path": str(path),
+        "bytes": None,
+        "sha256": None,
+    }
+
+
+def _resolve_role_assets(
+    *,
+    model_dir: str | Path,
+    checkpoint: str | Path | None,
+    device: str,
+    report_label: str,
+    explicit_calibration: str | None,
+    explicit_tactics: str | None,
+    policy_metadata: Mapping[str, object],
+) -> dict:
+    """Record the calibration and tactics files actually resolved for one precision."""
+    model_root = Path(model_dir)
+    ckpt_root = (
+        Path(checkpoint).parent
+        if checkpoint is not None and Path(checkpoint).is_file()
+        else model_root
+    )
+
+    calibration_asset: dict | None = None
+    meta_cal = policy_metadata.get("calibration")
+    if isinstance(meta_cal, (str, Path)) and str(meta_cal):
+        calibration_asset = _file_audit_entry(meta_cal, source="policy_metadata")
+    elif explicit_calibration is not None:
+        calibration_asset = _file_audit_entry(explicit_calibration, source="explicit")
+    elif report_label == "fp8_static":
+        for candidate in (
+            ckpt_root / "calibration.json",
+            model_root / "calibration.json",
+        ):
+            if candidate.is_file():
+                calibration_asset = _file_audit_entry(
+                    candidate, source="checkpoint_dir"
+                )
+                break
+
+    tactics_asset: dict | None = None
+    meta_tactics = policy_metadata.get("tactics")
+    if isinstance(meta_tactics, (str, Path)) and str(meta_tactics):
+        tactics_asset = _file_audit_entry(meta_tactics, source="policy_metadata")
+    elif explicit_tactics is not None:
+        tactics_asset = _file_audit_entry(explicit_tactics, source="explicit")
+    elif (model_root / "tactics.json").is_file():
+        tactics_asset = _file_audit_entry(
+            model_root / "tactics.json", source="checkpoint_dir"
+        )
+    else:
+        try:
+            from apxinf_robo.engine import resolve_tactics
+
+            resolved = resolve_tactics(
+                device,
+                report_label,
+                model_dir=model_root,
+                allow_missing=True,
+            )
+            if resolved is not None:
+                tactics_asset = _file_audit_entry(resolved, source="default_device")
+        except (ImportError, OSError, RuntimeError, ValueError) as exc:
+            tactics_asset = {
+                "source": "unresolved",
+                "path": None,
+                "bytes": None,
+                "sha256": None,
+                "error": repr(exc),
+            }
+
+    return {
+        "precision": report_label,
+        "calibration": calibration_asset,
+        "tactics": tactics_asset,
+    }
+
+
+def _run_precision_pass(
+    *,
+    loader,
+    args: argparse.Namespace,
+    convention,
+    contract: ComparisonContract,
+    samples: Sequence[_pc.PairedSample],
+    label: str,
+    engine_label: str,
+    tokenizer: str,
+    norm_stats_arg: str | None,
+    checkpoint: str,
+    run_id: str,
+) -> tuple[int, list[SampleRecord] | None, dict | None]:
+    """Load one precision in an isolated frame, infer every sample, then release it."""
+    policy = None
+    try:
+        try:
+            policy = loader(
+                args.model_dir,
+                precision=engine_label,
+                model_type=args.model_type,
+                device=args.device,
+                action_dim=contract.valid_action_dim,
+                image_keys=convention.image_keys,
+                state_key=convention.state_key,
+                prompt_key=convention.prompt_key,
+                tokenizer_path=tokenizer,
+                norm_stats=norm_stats_arg,
+                norm_key=args.norm_key,
+                checkpoint=checkpoint,
+                calibration=args.calibration,
+                tactics=args.tactics,
+                action_horizon=contract.horizon,
+                num_views=args.num_views,
+                num_flow_steps=args.num_flow_steps,
+                flow_start_time=args.flow_start_time,
+                discrete_state=False,
+                seed=args.seed,
+            )
+        except Exception as error:  # noqa: BLE001
+            print(f"run: cannot load {label}: {error}", file=sys.stderr)
+            return EXIT_INFER, None, None
+
+        metadata = dict(getattr(policy, "metadata", {}))
+        records: list[SampleRecord] = []
+        try:
+            validate_policy_metadata(
+                metadata,
+                report_label=label,
+                contract=contract,
+            )
+            for sample in samples:
+                supplied = sample.noise.copy()
+                result = policy.infer(_payload(sample.observation), noise=supplied)
+                arrays = arrays_from_result(result, contract)
+                noise_echo = verify_noise_echo(result, supplied)
+                records.append(
+                    SampleRecord(
+                        sample_id=sample.sample_id,
+                        precision=label,
+                        arrays=arrays,
+                        hashes={
+                            "observation": sample.observation_sha256,
+                            "noise": sample.noise_sha256,
+                            "noise_echo": noise_echo,
+                            "run_id": run_id,
+                        },
+                        executed_steps=sample.executed_steps,
+                    )
+                )
+        except ContractError as error:
+            print(
+                f"run: contract validation failed at {label}: {error}",
+                file=sys.stderr,
+            )
+            return EXIT_CONTRACT, None, None
+        except Exception as error:  # noqa: BLE001
+            print(f"run: inference failed at {label}: {error}", file=sys.stderr)
+            return EXIT_INFER, None, None
+
+        role_assets = _resolve_role_assets(
+            model_dir=args.model_dir,
+            checkpoint=checkpoint,
+            device=args.device,
+            report_label=label,
+            explicit_calibration=args.calibration,
+            explicit_tactics=args.tactics,
+            policy_metadata=metadata,
+        )
+        return EXIT_OK, records, role_assets
+    finally:
+        if policy is not None:
+            close = getattr(policy, "close", None)
+            if callable(close):
+                close()
+            del close
+        del policy
+
+
 def cmd_run(args: argparse.Namespace) -> int:
     if args.model_type != "pi05":
         print(
@@ -359,6 +598,7 @@ def cmd_run(args: argparse.Namespace) -> int:
             state_dim=args.state_dim,
             horizon=contract.horizon,
             model_action_dim=contract.full_action_dim,
+            executed_prefix=contract.executed_prefix,
         )
         assets = checkpoint_manifest(
             args.model_dir,
@@ -366,6 +606,7 @@ def cmd_run(args: argparse.Namespace) -> int:
             tokenizer_path=args.tokenizer,
             norm_stats=args.norm_stats,
             norm_key=args.norm_key,
+            discrete_state=False,
             horizon=contract.horizon,
             model_action_dim=contract.full_action_dim,
             valid_action_dim=contract.valid_action_dim,
@@ -379,79 +620,31 @@ def cmd_run(args: argparse.Namespace) -> int:
     checkpoint = assets["files"]["checkpoint"]["path"]
     out = Path(args.out)
     bundle_dir = out.parent if out.suffix == ".json" else out
-    bundles: list[Path] = []
+    run_id = uuid.uuid4().hex
     loaded_records: list[list[SampleRecord]] = []
+    resolved_assets: dict[str, dict] = {}
     try:
         for role, label, engine_label in zip(
             ("baseline", "candidate"), labels, engine_labels
         ):
-            try:
-                policy = load_pi05_libero_policy(
-                    args.model_dir,
-                    precision=engine_label,
-                    model_type=args.model_type,
-                    device=args.device,
-                    action_dim=contract.valid_action_dim,
-                    image_keys=convention.image_keys,
-                    state_key=convention.state_key,
-                    prompt_key=convention.prompt_key,
-                    tokenizer_path=tokenizer,
-                    norm_stats=norm_stats_arg,
-                    norm_key=args.norm_key,
-                    checkpoint=checkpoint,
-                    calibration=args.calibration,
-                    tactics=args.tactics,
-                    action_horizon=contract.horizon,
-                    num_views=args.num_views,
-                    num_flow_steps=args.num_flow_steps,
-                    flow_start_time=args.flow_start_time,
-                    discrete_state=False,
-                    seed=args.seed,
-                )
-            except Exception as error:  # noqa: BLE001
-                print(f"run: cannot load {label}: {error}", file=sys.stderr)
-                return EXIT_INFER
-            records = []
-            try:
-                validate_policy_metadata(
-                    dict(getattr(policy, "metadata", {})),
-                    report_label=label,
-                    contract=contract,
-                )
-                for sample in samples:
-                    supplied = sample.noise.copy()
-                    result = policy.infer(_payload(sample.observation), noise=supplied)
-                    arrays = arrays_from_result(result, contract)
-                    noise_echo = verify_noise_echo(result, supplied)
-                    records.append(
-                        SampleRecord(
-                            sample_id=sample.sample_id,
-                            precision=label,
-                            arrays=arrays,
-                            hashes={
-                                "observation": sample.observation_sha256,
-                                "noise": sample.noise_sha256,
-                                "noise_echo": noise_echo,
-                            },
-                        )
-                    )
-            except ContractError as error:
-                print(
-                    f"run: contract validation failed at {label}: {error}",
-                    file=sys.stderr,
-                )
-                return EXIT_CONTRACT
-            except Exception as error:  # noqa: BLE001
-                print(f"run: inference failed at {label}: {error}", file=sys.stderr)
-                return EXIT_INFER
-            finally:
-                close = getattr(policy, "close", None)
-                if callable(close):
-                    close()
-            bundle = bundle_dir / f"{role}_{label}.npz"
-            save_bundle(bundle, records)
-            bundles.append(bundle)
+            exit_code, records, role_assets = _run_precision_pass(
+                loader=load_pi05_libero_policy,
+                args=args,
+                convention=convention,
+                contract=contract,
+                samples=samples,
+                label=label,
+                engine_label=engine_label,
+                tokenizer=tokenizer,
+                norm_stats_arg=norm_stats_arg,
+                checkpoint=checkpoint,
+                run_id=run_id,
+            )
+            _release_gpu_memory()
+            if exit_code != EXIT_OK or records is None or role_assets is None:
+                return exit_code
             loaded_records.append(records)
+            resolved_assets[role] = role_assets
     except Exception as error:  # noqa: BLE001 - bundle/report plumbing failure
         print(f"run: paired execution failed: {error}", file=sys.stderr)
         return EXIT_INFER
@@ -465,8 +658,20 @@ def cmd_run(args: argparse.Namespace) -> int:
     except ContractError as error:
         print(f"run: comparison contract failed: {error}", file=sys.stderr)
         return EXIT_CONTRACT
+
+    shortened_chunks = [
+        {
+            "sample_id": sample.sample_id,
+            "executed_steps": sample.executed_steps,
+            "executed_prefix": contract.executed_prefix,
+        }
+        for sample in samples
+        if sample.executed_steps is not None
+        and sample.executed_steps < contract.executed_prefix
+    ]
     report["pairing"] = {
         "schema": "pi05_real_checkpoint_pairing_v1",
+        "run_id": run_id,
         "sample_ids": sample_ids,
         "samples": [
             {
@@ -476,12 +681,16 @@ def cmd_run(args: argparse.Namespace) -> int:
                 "noise_sha256": sample.noise_sha256,
                 "noise_shape": list(sample.noise.shape),
                 "noise_dtype": str(sample.noise.dtype),
+                "executed_steps": sample.executed_steps,
+                "replan_steps": sample.replan_steps,
             }
             for sample in samples
         ],
+        "shortened_chunks": shortened_chunks,
         "report_precisions": labels,
         "engine_precisions": engine_labels,
         "checkpoint": assets,
+        "resolved_assets": resolved_assets,
         "policy_options": {
             "model_type": args.model_type,
             "device": args.device,
@@ -505,8 +714,27 @@ def cmd_run(args: argparse.Namespace) -> int:
         },
         "environment": _runtime_manifest(args.device),
     }
-    report["environment"] = environment_manifest(bundles)
-    return _finish(report, args)
+
+    staged_bundles: list[tuple[Path, Path]] = []
+    try:
+        bundle_hashes: dict[str, str] = {}
+        for role, label, records in zip(
+            ("baseline", "candidate"), labels, loaded_records
+        ):
+            final_bundle = bundle_dir / f"{role}_{label}.npz"
+            staged_bundle = bundle_dir / f".{role}_{label}.{run_id}.tmp.npz"
+            save_bundle(staged_bundle, records, run_id=run_id)
+            staged_bundles.append((staged_bundle, final_bundle))
+            bundle_hashes[str(final_bundle)] = sha256_file(staged_bundle)
+        env_info = environment_manifest()
+        env_info["files"] = bundle_hashes
+        report["environment"] = env_info
+        return _finish(report, args, staged_bundles=staged_bundles)
+    except Exception as error:  # noqa: BLE001 - bundle/report staging failure
+        for tmp_path, _ in staged_bundles:
+            tmp_path.unlink(missing_ok=True)
+        print(f"run: failed to publish paired outputs: {error}", file=sys.stderr)
+        return EXIT_INFER
 
 
 def build_parser() -> argparse.ArgumentParser:

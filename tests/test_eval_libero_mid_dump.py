@@ -344,4 +344,301 @@ def test_dump_noise_bank_cli_guards_and_run_identity(
     bank_id = eval_libero.run_identity(bank_args)
     assert "dump_noise_bank" not in plain_id
     assert bank_id["dump_noise_bank"] is True
+    assert bank_id["dump_skip"] == plain_args.dump_skip
     assert plain_id != bank_id
+
+    # Changing --dump-skip (or stride/caps) changes the run identity for noise-bank runs.
+    skipped_args = eval_libero.parse_args(
+        [
+            *in_proc,
+            "--dump-observations",
+            str(tmp_path / "d"),
+            "--dump-noise-bank",
+            str(tmp_path / "n.npz"),
+            "--dump-skip",
+            "100",
+            *base,
+        ]
+    )
+    assert eval_libero.run_identity(skipped_args) != bank_id
+
+    # Legacy identity-less rows are accepted by plain runs but refused by noise-bank runs.
+    legacy_ledger = tmp_path / "legacy.jsonl"
+    legacy_ledger.write_text(
+        json.dumps(
+            {
+                "status": "completed",
+                "suite": "libero_10",
+                "task_id": 0,
+                "trial_id": 0,
+                "precision": "bf16",
+                "success": True,
+            }
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    assert len(eval_libero.completed_runs(legacy_ledger, "bf16", plain_id)) == 1
+    with pytest.raises(ValueError, match="--dump-noise-bank"):
+        eval_libero.completed_runs(legacy_ledger, "bf16", bank_id)
+
+
+def test_manifest_records_replan_and_executed_steps_including_early_termination(
+    tmp_path: pathlib.Path,
+) -> None:
+    class FiveStepBackend(StubBackend):
+        metadata: ClassVar[dict] = {"action_horizon": 5, "action_dim": 7, "model_action_dim": 32}
+
+        def infer(self, base, wrist, state, prompt, noise=None):
+            self.noises.append(None if noise is None else np.array(noise))
+            return np.zeros((5, 7), dtype=np.float32), None, {
+                "model_seconds": 0.0,
+                "server_processor_seconds": 0.0,
+            }
+
+    dump_dir = tmp_path / "early_dumps"
+    recorder = eval_libero.ObservationRecorder(
+        dump_dir, skip=0, every=1, max_per_episode=5, max_total=10
+    )
+    # Episode completes after 8 real actions: chunk 0 executes 5, chunk 1 ends early at 3.
+    record = eval_libero.run_episode(
+        StubEnv(frames=eval_libero.WAIT_STEPS + 8),
+        np.zeros(7, dtype=np.float32),
+        "libero_10",
+        0,
+        0,
+        "pick up the bowl",
+        FiveStepBackend(),
+        "in_process_api",
+        0,
+        False,
+        1.0,
+        5,
+        -1.0,
+        20,
+        None,
+        recorder,
+    )
+    recorder.close()
+    assert record["success"] is True
+    assert record["action_steps"] == 8
+    entries = [
+        json.loads(line)
+        for line in (dump_dir / "manifest.jsonl").read_text(encoding="utf-8").splitlines()
+    ]
+    assert [(e["replan"], e["replan_steps"], e["executed_steps"]) for e in entries] == [
+        (0, 5, 5),
+        (1, 5, 3),
+    ]
+
+
+def test_reusing_sample_id_with_different_seed_or_tampered_frame_raises(
+    tmp_path: pathlib.Path,
+) -> None:
+    dump_dir = tmp_path / "shared"
+    bank = tmp_path / "noise.npz"
+    first = eval_libero.ObservationRecorder(
+        dump_dir,
+        skip=0,
+        every=1,
+        max_total=5,
+        noise_bank=bank,
+        noise_shape=(2, 3),
+        seed=7,
+    )
+    _episode(tmp_path, first, max_steps=1)
+    first.close()
+    sample_id = "mid-libero_10-task0-trial0-replan0000"
+    with np.load(bank, allow_pickle=False) as saved:
+        seed7_noise = np.array(saved[sample_id])
+    seed7_frame_bytes = (dump_dir / f"{sample_id}.npz").read_bytes()
+
+    # Reusing the capture directory with a different seed must fail loudly and
+    # keep both the original frame and the original noise bank intact.
+    second = eval_libero.ObservationRecorder(
+        dump_dir,
+        skip=0,
+        every=1,
+        max_total=5,
+        noise_bank=bank,
+        noise_shape=(2, 3),
+        seed=8,
+    )
+    with pytest.raises(ValueError, match="disagrees with manifest"):
+        _episode(tmp_path, second, max_steps=1)
+    second.close()
+    with np.load(bank, allow_pickle=False) as after:
+        np.testing.assert_array_equal(after[sample_id], seed7_noise)
+    assert (dump_dir / f"{sample_id}.npz").read_bytes() == seed7_frame_bytes
+
+    # flush_noise_bank also refuses to overwrite an existing key with different noise.
+    second._noise[sample_id] = np.ones((2, 3), dtype=np.float32) * 9.0
+    with pytest.raises(ValueError, match="refusing to overwrite"):
+        second.flush_noise_bank()
+
+    # Tampering the stored observation file is caught when reusing the ID.
+    (dump_dir / f"{sample_id}.npz").write_bytes(b"corrupted")
+    third = eval_libero.ObservationRecorder(
+        dump_dir,
+        skip=0,
+        every=1,
+        max_total=5,
+        noise_bank=bank,
+        noise_shape=(2, 3),
+        seed=7,
+    )
+    with pytest.raises(ValueError, match="stored observation sha256"):
+        _episode(tmp_path, third, max_steps=1)
+
+
+def _install_fake_libero(monkeypatch, *, frames: int):
+    import sys
+    import types
+
+    class FakeTask:
+        language = "pick up the bowl"
+
+    class FakeSuite:
+        n_tasks = 1
+
+        def get_task(self, task_id: int):
+            return FakeTask()
+
+        def get_task_init_states(self, task_id: int):
+            return [np.zeros(7, dtype=np.float32)]
+
+    benchmark_mod = types.ModuleType("libero.libero.benchmark")
+    benchmark_mod.get_benchmark_dict = lambda: {"libero_10": FakeSuite}
+    libero_inner = types.ModuleType("libero.libero")
+    libero_inner.benchmark = benchmark_mod
+    libero_outer = types.ModuleType("libero")
+    libero_outer.libero = libero_inner
+    monkeypatch.setitem(sys.modules, "libero", libero_outer)
+    monkeypatch.setitem(sys.modules, "libero.libero", libero_inner)
+    monkeypatch.setitem(sys.modules, "libero.libero.benchmark", benchmark_mod)
+    monkeypatch.setattr(eval_libero, "make_env", lambda task, seed: StubEnv(frames=frames))
+
+
+def test_flush_noise_bank_persists_before_ledger_completion_and_retries_cleanly(
+    tmp_path: pathlib.Path, monkeypatch
+) -> None:
+    _install_fake_libero(monkeypatch, frames=eval_libero.WAIT_STEPS + 4)
+
+    class MainStubBackend(StubBackend):
+        metadata: ClassVar[dict] = {
+            "action_horizon": 2,
+            "action_dim": 7,
+            "model_action_dim": 32,
+        }
+
+        def close(self) -> None:
+            pass
+
+    monkeypatch.setattr(eval_libero, "build_backend", lambda args: MainStubBackend())
+
+    real_flush = eval_libero.ObservationRecorder.flush_noise_bank
+    calls = {"count": 0}
+
+    def flaky_flush(self):
+        calls["count"] += 1
+        if calls["count"] == 1:
+            raise OSError("injected disk error")
+        return real_flush(self)
+
+    monkeypatch.setattr(eval_libero.ObservationRecorder, "flush_noise_bank", flaky_flush)
+
+    results_jsonl = tmp_path / "results.jsonl"
+    summary_json = tmp_path / "summary.json"
+    dump_dir = tmp_path / "obs"
+    bank_path = tmp_path / "noise.npz"
+
+    eval_libero.main(
+        [
+            "--backend",
+            "in-process",
+            "--model-dir",
+            str(tmp_path),
+            "--precision",
+            "bf16",
+            "--suite",
+            "libero_10",
+            "--tasks",
+            "0",
+            "--trials-per-task",
+            "1",
+            "--replan-steps",
+            "1",
+            "--max-steps",
+            "2",
+            "--max-attempts",
+            "2",
+            "--dump-skip",
+            "0",
+            "--dump-every",
+            "1",
+            "--dump-observations",
+            str(dump_dir),
+            "--dump-noise-bank",
+            str(bank_path),
+            "--results-jsonl",
+            str(results_jsonl),
+            "--summary-json",
+            str(summary_json),
+        ]
+    )
+
+    rows = [json.loads(line) for line in results_jsonl.read_text(encoding="utf-8").splitlines()]
+    assert [row["status"] for row in rows] == ["technical_error", "completed"]
+    assert bank_path.is_file()
+    with np.load(bank_path, allow_pickle=False) as bank:
+        assert "mid-libero_10-task0-trial0-replan0000" in bank.files
+    # Resume must succeed without duplicate-completed ledger failure.
+    resumed = eval_libero.completed_runs(
+        results_jsonl, "bf16", rows[-1]["identity"]
+    )
+    assert list(resumed) == [("libero_10", 0, 0)]
+
+
+def test_groot_rejects_observation_only_dump_before_rollout(
+    tmp_path: pathlib.Path, monkeypatch
+) -> None:
+    _install_fake_libero(monkeypatch, frames=eval_libero.WAIT_STEPS + 2)
+    env_created = []
+    monkeypatch.setattr(
+        eval_libero,
+        "make_env",
+        lambda task, seed: env_created.append((task, seed)) or StubEnv(),
+    )
+
+    class GrootStubBackend:
+        model_type = "gr00t"
+        metadata: ClassVar[dict] = {"model_type": "gr00t", "action_horizon": 2}
+
+        def close(self) -> None:
+            pass
+
+    monkeypatch.setattr(eval_libero, "build_backend", lambda args: GrootStubBackend())
+    with pytest.raises(ValueError, match="--dump-observations is not supported"):
+        eval_libero.main(
+            [
+                "--backend",
+                "in-process",
+                "--model-dir",
+                str(tmp_path),
+                "--precision",
+                "bf16",
+                "--suite",
+                "libero_10",
+                "--tasks",
+                "0",
+                "--trials-per-task",
+                "1",
+                "--dump-observations",
+                str(tmp_path / "obs"),
+                "--results-jsonl",
+                str(tmp_path / "r.jsonl"),
+                "--summary-json",
+                str(tmp_path / "s.json"),
+            ]
+        )
+    assert env_created == []

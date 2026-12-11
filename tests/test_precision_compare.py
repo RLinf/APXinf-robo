@@ -477,3 +477,287 @@ def test_load_bundle_and_cli_compare_reject_npy_malformed_meta_and_bad_mae(
             )
             == 1
         )
+
+    # Empty (0-byte) bundle fails cleanly with ContractError and CLI exit 1.
+    empty_bundle = tmp_path / "empty.npz"
+    empty_bundle.write_bytes(b"")
+    with pytest.raises(ContractError):
+        load_bundle(empty_bundle)
+    assert (
+        cli.main(
+            [
+                "compare",
+                "--baseline",
+                str(base_bundle),
+                "--candidate",
+                str(empty_bundle),
+                "--out",
+                str(tmp_path / "empty_out"),
+                *args,
+            ]
+        )
+        == 1
+    )
+
+
+def test_finite_float64_overflow_fails_closed(tmp_path: Path) -> None:
+    cli = _cli()
+    base = np.zeros((4, 7), dtype=np.float64)
+    cand = np.zeros((4, 7), dtype=np.float64)
+    base[0, :] = -1e308
+    cand[0, :] = 1e308
+    report = pair(base, cand)
+    assert report["status"] == "failed"
+    assert report["samples"][0]["status"] == "non_finite"
+    prefix = report["domains"]["policy_actions"]["slices"]["executed_prefix"]
+    assert prefix["non_finite"] == 7
+    assert prefix["mae"] is None
+    assert prefix["rmse"] is None
+    assert prefix["max_abs"] is None
+    assert all(v is None for v in prefix["per_dim_mae"])
+    gate = evaluate_gates(report, max_prefix_mae=0.0)
+    assert gate["status"] == "failed"
+    assert "report_not_ok" in gate["reasons"]
+    assert "missing_prefix_mae" in gate["reasons"]
+
+    save_bundle(tmp_path / "b.npz", [record("s0", "bf16", base)])
+    save_bundle(tmp_path / "c.npz", [record("s0", "int8_dynamic", cand)])
+    exit_code = cli.main(
+        [
+            "compare",
+            "--baseline",
+            str(tmp_path / "b.npz"),
+            "--candidate",
+            str(tmp_path / "c.npz"),
+            "--horizon",
+            "4",
+            "--executed-prefix",
+            "2",
+            "--full-action-dim",
+            "10",
+            "--max-prefix-mae",
+            "0.0",
+            "--out",
+            str(tmp_path / "overflow_out"),
+        ]
+    )
+    assert exit_code == 3
+
+    # Large finite differences (1e200) must not overflow RMSE squaring.
+    big_base = np.zeros((4, 7), dtype=np.float64)
+    big_cand = np.full((4, 7), 1e200, dtype=np.float64)
+    big_report = pair(big_base, big_cand)
+    assert big_report["status"] == "ok"
+    assert big_report["domains"]["policy_actions"]["slices"]["executed_prefix"]["rmse"] == pytest.approx(
+        1e200
+    )
+
+
+def test_custom_gripper_dim_aligns_group_and_sign_diagnostics() -> None:
+    base = np.zeros((5, 8), dtype=np.float32)
+    cand = base.copy()
+    base[:, 7] = -1.0
+    cand[:, 7] = 1.0
+    custom = ComparisonContract(
+        horizon=5,
+        executed_prefix=5,
+        full_action_dim=10,
+        valid_action_dim=8,
+        gripper_dim=7,
+    )
+    report = compare_outputs(
+        [SampleRecord("s0", "bf16", {"policy_actions": base})],
+        [SampleRecord("s0", "int8_dynamic", {"policy_actions": cand})],
+        custom,
+    )
+    assert report["gripper"]["dim"] == 7
+    assert report["gripper"]["slices"]["executed_prefix"]["disagreements"] == 5
+    groups = report["domains"]["policy_actions"]["slices"]["executed_prefix"]["groups"]
+    assert groups["gripper_command"]["dims"] == [7, 8]
+    assert groups["gripper_command"]["mae"] == pytest.approx(2.0)
+    assert groups["non_gripper_command"]["indices"] == [0, 1, 2, 3, 4, 5, 6]
+    assert groups["non_gripper_command"]["mae"] == 0.0
+
+
+def test_bundle_run_id_and_executed_steps_validation(tmp_path: Path) -> None:
+    cli = _cli()
+    actions = np.zeros((10, 7), dtype=np.float32)
+    args = ["--horizon", "10", "--executed-prefix", "5", "--full-action-dim", "10"]
+
+    save_bundle(
+        tmp_path / "b_run1.npz",
+        [record("s0", "bf16", actions, observation="o", noise="n")],
+        run_id="run-1",
+    )
+    save_bundle(
+        tmp_path / "c_run2.npz",
+        [record("s0", "int8_dynamic", actions, observation="o", noise="n")],
+        run_id="run-2",
+    )
+    save_bundle(
+        tmp_path / "c_run1.npz",
+        [record("s0", "int8_dynamic", actions, observation="o", noise="n")],
+        run_id="run-1",
+    )
+    save_bundle(
+        tmp_path / "c_no_run.npz",
+        [record("s0", "int8_dynamic", actions, observation="o", noise="n")],
+    )
+
+    assert (
+        cli.main(
+            [
+                "compare",
+                "--baseline",
+                str(tmp_path / "b_run1.npz"),
+                "--candidate",
+                str(tmp_path / "c_run1.npz"),
+                "--out",
+                str(tmp_path / "same_run"),
+                *args,
+            ]
+        )
+        == 0
+    )
+    assert (
+        cli.main(
+            [
+                "compare",
+                "--baseline",
+                str(tmp_path / "b_run1.npz"),
+                "--candidate",
+                str(tmp_path / "c_run2.npz"),
+                "--out",
+                str(tmp_path / "diff_run"),
+                *args,
+            ]
+        )
+        == 1
+    )
+    assert (
+        cli.main(
+            [
+                "compare",
+                "--baseline",
+                str(tmp_path / "b_run1.npz"),
+                "--candidate",
+                str(tmp_path / "c_no_run.npz"),
+                "--out",
+                str(tmp_path / "missing_run"),
+                *args,
+            ]
+        )
+        == 1
+    )
+
+    # Executed steps > --executed-prefix fails closed in offline compare.
+    cand_shifted = actions.copy()
+    cand_shifted[5:10, :] = 1.0
+    save_bundle(
+        tmp_path / "b_exec10.npz",
+        [SampleRecord("s0", "bf16", {"policy_actions": actions}, executed_steps=10)],
+        run_id="exec-run",
+    )
+    save_bundle(
+        tmp_path / "c_exec10.npz",
+        [
+            SampleRecord(
+                "s0", "int8_dynamic", {"policy_actions": cand_shifted}, executed_steps=10
+            )
+        ],
+        run_id="exec-run",
+    )
+    assert (
+        cli.main(
+            [
+                "compare",
+                "--baseline",
+                str(tmp_path / "b_exec10.npz"),
+                "--candidate",
+                str(tmp_path / "c_exec10.npz"),
+                "--max-prefix-mae",
+                "0.0",
+                "--out",
+                str(tmp_path / "exec_prefix5"),
+                *args,
+            ]
+        )
+        == 1
+    )
+    assert (
+        cli.main(
+            [
+                "compare",
+                "--baseline",
+                str(tmp_path / "b_exec10.npz"),
+                "--candidate",
+                str(tmp_path / "c_exec10.npz"),
+                "--horizon",
+                "10",
+                "--executed-prefix",
+                "10",
+                "--full-action-dim",
+                "10",
+                "--max-prefix-mae",
+                "0.0",
+                "--out",
+                str(tmp_path / "exec_prefix10"),
+            ]
+        )
+        == 3
+    )
+
+
+def test_cli_summary_reports_selected_gate_domain(tmp_path: Path, capsys) -> None:
+    cli = _cli()
+    policy_actions = np.zeros((4, 7), dtype=np.float32)
+    base_norm = np.zeros((4, 10), dtype=np.float32)
+    cand_norm = np.zeros((4, 10), dtype=np.float32)
+    cand_norm[:2, :7] = 1.0
+    save_bundle(
+        tmp_path / "b.npz",
+        [
+            SampleRecord(
+                "s0",
+                "bf16",
+                {"policy_actions": policy_actions, "normalized_model": base_norm},
+            )
+        ],
+    )
+    save_bundle(
+        tmp_path / "c.npz",
+        [
+            SampleRecord(
+                "s0",
+                "int8_dynamic",
+                {"policy_actions": policy_actions, "normalized_model": cand_norm},
+            )
+        ],
+    )
+    exit_code = cli.main(
+        [
+            "compare",
+            "--baseline",
+            str(tmp_path / "b.npz"),
+            "--candidate",
+            str(tmp_path / "c.npz"),
+            "--horizon",
+            "4",
+            "--executed-prefix",
+            "2",
+            "--full-action-dim",
+            "10",
+            "--gate-domain",
+            "normalized_model",
+            "--max-prefix-mae",
+            "0.0",
+            "--out",
+            str(tmp_path / "gate_domain_out"),
+        ]
+    )
+    assert exit_code == 3
+    summary = json.loads(capsys.readouterr().out.strip().splitlines()[-1])
+    assert summary["metric_domain"] == "normalized_model"
+    assert summary["prefix_mae"] == pytest.approx(1.0)
+    assert summary["gate"]["status"] == "failed"
+    assert summary["gate"]["domain"] == "normalized_model"

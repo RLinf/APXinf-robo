@@ -146,24 +146,40 @@ class ObservationRecorder:
         )
         self.noise_shape = noise_shape
         self.seed = seed
-        self._recorded_ids: set[str] = set()
+        self._recorded_entries: dict[str, dict] = {}
         if self.manifest.exists():
-            for line in self.manifest.read_text(encoding="utf-8").splitlines():
+            for line_number, line in enumerate(
+                self.manifest.read_text(encoding="utf-8").splitlines(), 1
+            ):
                 if not line.strip():
                     continue
                 entry = json.loads(line)
+                if not isinstance(entry, dict):
+                    raise TypeError(
+                        f"manifest {self.manifest} line {line_number} must be a JSON object"
+                    )
                 sample_id = entry.get("sample_id")
-                if sample_id is not None:
-                    self._recorded_ids.add(str(sample_id))
-        self.total = len(self._recorded_ids)
+                if not isinstance(sample_id, str) or not sample_id:
+                    raise ValueError(
+                        f"manifest {self.manifest} line {line_number} has invalid sample_id {sample_id!r}"
+                    )
+                previous = self._recorded_entries.get(sample_id)
+                if previous is not None and previous != entry:
+                    raise ValueError(
+                        f"manifest {self.manifest} has conflicting entries for {sample_id!r}"
+                    )
+                self._recorded_entries[sample_id] = entry
+        self.total = len(self._recorded_entries)
         self._episode = None
         self._in_episode = 0
         self._noise: dict[str, np.ndarray] = {}
+        self._pending: dict | None = None
 
     def start_episode(self, suite: str, task_id: int, trial_id: int) -> None:
         """Reset per-episode counters before starting or retrying an episode."""
         self._episode = (suite, task_id, trial_id)
         self._in_episode = 0
+        self._pending = None
 
     def _generate_noise(
         self, suite: str, task_id: int, trial_id: int, replan: int
@@ -178,10 +194,93 @@ class ObservationRecorder:
             raise ValueError("generated noise failed shape/finite validation")
         return np.ascontiguousarray(noise, dtype=np.float32)
 
-    def record(
-        self, *, images, state, prompt, suite, task_id, trial_id, replan, action_step
-    ):
-        """Write one frame when the stride and caps allow it; return its noise or None."""
+    def _validate_reuse(
+        self,
+        sample_id: str,
+        prev: dict,
+        *,
+        suite: str,
+        task_id: int,
+        trial_id: int,
+        replan: int,
+        replan_steps: int | None,
+    ) -> np.ndarray | None:
+        stored_name = prev.get("path") or f"{sample_id}.npz"
+        stored_path = self.directory / str(stored_name)
+        if not stored_path.is_file():
+            raise ValueError(
+                f"cannot reuse sample_id {sample_id!r}: recorded observation {stored_path} is missing"
+            )
+        actual_obs_sha = hashlib.sha256(stored_path.read_bytes()).hexdigest()
+        recorded_obs_sha = prev.get("sha256")
+        if actual_obs_sha != recorded_obs_sha:
+            raise ValueError(
+                f"cannot reuse sample_id {sample_id!r}: stored observation sha256 "
+                f"{actual_obs_sha} disagrees with manifest {recorded_obs_sha!r}"
+            )
+        recorded_replan_steps = prev.get("replan_steps")
+        if (
+            replan_steps is not None
+            and recorded_replan_steps is not None
+            and int(recorded_replan_steps) != int(replan_steps)
+        ):
+            raise ValueError(
+                f"cannot reuse sample_id {sample_id!r}: replan_steps {replan_steps} "
+                f"disagrees with manifest {recorded_replan_steps}"
+            )
+        want_noise = self.noise_bank_path is not None and self.noise_shape is not None
+        recorded_noise_sha = prev.get("noise_sha256")
+        if want_noise != (recorded_noise_sha is not None):
+            raise ValueError(
+                f"cannot reuse sample_id {sample_id!r}: noise-bank mode disagrees with "
+                f"manifest {self.manifest}"
+            )
+        if not want_noise:
+            return None
+        noise = self._generate_noise(suite, task_id, trial_id, replan)
+        actual_noise_sha = sha256_array(noise)
+        if actual_noise_sha != recorded_noise_sha:
+            raise ValueError(
+                f"cannot reuse sample_id {sample_id!r}: generated noise sha256 "
+                f"{actual_noise_sha} disagrees with manifest {recorded_noise_sha!r}; "
+                "use a fresh --dump-observations directory or matching --seed"
+            )
+        persisted = False
+        if self.noise_bank_path.exists():
+            with np.load(self.noise_bank_path, allow_pickle=False) as existing:
+                if sample_id in existing.files:
+                    existing_sha = sha256_array(np.array(existing[sample_id]))
+                    if existing_sha != recorded_noise_sha:
+                        raise ValueError(
+                            f"cannot reuse sample_id {sample_id!r}: noise bank "
+                            f"{self.noise_bank_path} entry sha256 {existing_sha} disagrees "
+                            f"with manifest {recorded_noise_sha!r}"
+                        )
+                    persisted = True
+        buffered = self._noise.get(sample_id)
+        if buffered is not None and sha256_array(buffered) != recorded_noise_sha:
+            raise ValueError(
+                f"cannot reuse sample_id {sample_id!r}: buffered noise disagrees with manifest"
+            )
+        if not persisted:
+            self._noise[sample_id] = noise
+        return noise
+
+    def begin_chunk(
+        self,
+        *,
+        images,
+        state,
+        prompt,
+        suite,
+        task_id,
+        trial_id,
+        replan,
+        action_step,
+        replan_steps: int | None = None,
+    ) -> np.ndarray | None:
+        """Select a chunk for recording before inference and return its paired noise."""
+        self._pending = None
         key = (suite, task_id, trial_id)
         if key != self._episode:
             self._episode, self._in_episode = key, 0
@@ -192,62 +291,165 @@ class ObservationRecorder:
         if self._in_episode >= self.max_per_episode:
             return None
         sample_id = f"mid-{suite}-task{task_id}-trial{trial_id}-replan{replan:04d}"
-        if sample_id in self._recorded_ids:
-            self._in_episode += 1
-            if self.noise_bank_path is not None and self.noise_shape is not None:
-                noise = self._generate_noise(suite, task_id, trial_id, replan)
-                self._noise.setdefault(sample_id, noise)
-                return noise
-            return None
+        if sample_id in self._recorded_entries:
+            prev = self._recorded_entries[sample_id]
+            noise = self._validate_reuse(
+                sample_id,
+                prev,
+                suite=suite,
+                task_id=task_id,
+                trial_id=trial_id,
+                replan=replan,
+                replan_steps=replan_steps,
+            )
+            self._pending = {
+                "reuse": True,
+                "sample_id": sample_id,
+                "prev": prev,
+                "executed_steps": 0,
+            }
+            return noise
         if self.total >= self.max_total:
             return None
-        path = write_observation_npz(
-            self.directory,
-            sample_id,
-            _observation(images[0], images[1], state, prompt),
-        )
         noise = None
         if self.noise_bank_path is not None and self.noise_shape is not None:
             noise = self._generate_noise(suite, task_id, trial_id, replan)
-            self._noise[sample_id] = noise
-        entry = {
+        self._pending = {
+            "reuse": False,
             "sample_id": sample_id,
+            "images": (np.array(images[0], copy=True), np.array(images[1], copy=True)),
+            "state": np.array(state, copy=True),
+            "prompt": prompt,
             "suite": suite,
             "task_id": task_id,
             "trial_id": trial_id,
             "replan": replan,
             "action_step": action_step,
+            "replan_steps": None if replan_steps is None else int(replan_steps),
+            "noise": noise,
+            "executed_steps": 0,
+        }
+        return noise
+
+    def note_action_step(self) -> None:
+        """Count one simulator step executed from the active chunk."""
+        if self._pending is not None:
+            self._pending["executed_steps"] += 1
+
+    def finish_chunk(self) -> None:
+        """Commit the active chunk capture once its executed step count is known."""
+        if self._pending is None:
+            return
+        pending = self._pending
+        self._pending = None
+        executed_steps = int(pending["executed_steps"])
+        if executed_steps < 1:
+            return
+        if pending["reuse"]:
+            prev_executed = pending["prev"].get("executed_steps")
+            if prev_executed is not None and int(prev_executed) != executed_steps:
+                raise ValueError(
+                    f"cannot reuse sample_id {pending['sample_id']!r}: executed_steps "
+                    f"{executed_steps} disagrees with manifest {prev_executed}"
+                )
+            self._in_episode += 1
+            return
+
+        sample_id = pending["sample_id"]
+        images = pending["images"]
+        path = write_observation_npz(
+            self.directory,
+            sample_id,
+            _observation(images[0], images[1], pending["state"], pending["prompt"]),
+        )
+        noise = pending["noise"]
+        if noise is not None:
+            self._noise[sample_id] = noise
+        entry = {
+            "sample_id": sample_id,
+            "suite": pending["suite"],
+            "task_id": pending["task_id"],
+            "trial_id": pending["trial_id"],
+            "replan": pending["replan"],
+            "action_step": pending["action_step"],
+            "executed_steps": executed_steps,
             "path": path.name,
             "sha256": hashlib.sha256(path.read_bytes()).hexdigest(),
             # Same canonical hash as the comparator, so a manifest entry and a
             # comparison report can be cross-checked without a translation step.
             "noise_sha256": None if noise is None else sha256_array(noise),
         }
+        if pending["replan_steps"] is not None:
+            entry["replan_steps"] = pending["replan_steps"]
         with self.manifest.open("a", encoding="utf-8") as stream:
             stream.write(json.dumps(entry, sort_keys=True) + "\n")
             stream.flush()
             os.fsync(stream.fileno())
-        self._recorded_ids.add(sample_id)
+        self._recorded_entries[sample_id] = entry
         self.total += 1
         self._in_episode += 1
+
+    def record(
+        self,
+        *,
+        images,
+        state,
+        prompt,
+        suite,
+        task_id,
+        trial_id,
+        replan,
+        action_step,
+        replan_steps: int | None = None,
+        executed_steps: int | None = None,
+    ):
+        """Write one frame immediately when the caller already knows executed steps."""
+        noise = self.begin_chunk(
+            images=images,
+            state=state,
+            prompt=prompt,
+            suite=suite,
+            task_id=task_id,
+            trial_id=trial_id,
+            replan=replan,
+            action_step=action_step,
+            replan_steps=replan_steps,
+        )
+        if self._pending is not None:
+            self._pending["executed_steps"] = (
+                int(executed_steps)
+                if executed_steps is not None
+                else int(replan_steps or 1)
+            )
+            self.finish_chunk()
         return noise
 
     def flush_noise_bank(self) -> None:
-        """Persist buffered noise entries atomically, merging any existing bank."""
+        """Persist buffered noise entries atomically without overwriting conflicts."""
         if self.noise_bank_path is None or not self._noise:
             return
-        # A resumed run must not drop the noise this bank already holds.
-        bank = dict(self._noise)
+        # A resumed run must keep existing entries and refuse silent overwrites.
+        bank: dict[str, np.ndarray] = {}
         if self.noise_bank_path.exists():
             with np.load(self.noise_bank_path, allow_pickle=False) as existing:
                 for key in existing.files:
-                    bank.setdefault(key, np.array(existing[key]))
+                    bank[key] = np.array(existing[key])
+        for key, value in self._noise.items():
+            if key in bank and sha256_array(bank[key]) != sha256_array(value):
+                raise ValueError(
+                    f"noise bank {self.noise_bank_path} already contains different "
+                    f"noise for {key!r}; refusing to overwrite"
+                )
+            bank[key] = value
         self.noise_bank_path.parent.mkdir(parents=True, exist_ok=True)
         temporary = self.noise_bank_path.with_name(
             self.noise_bank_path.name + ".tmp.npz"
         )
         try:
-            np.savez_compressed(temporary, **bank)
+            with temporary.open("wb") as handle:
+                np.savez_compressed(handle, **bank)
+                handle.flush()
+                os.fsync(handle.fileno())
             os.replace(temporary, self.noise_bank_path)
         except BaseException:
             temporary.unlink(missing_ok=True)
@@ -363,6 +565,10 @@ def run_identity(args: argparse.Namespace, metadata: dict | None = None) -> dict
     }
     if getattr(args, "dump_noise_bank", None) is not None:
         identity["dump_noise_bank"] = True
+        identity["dump_skip"] = args.dump_skip
+        identity["dump_every"] = args.dump_every
+        identity["dump_max_per_episode"] = args.dump_max_per_episode
+        identity["dump_max_total"] = args.dump_max_total
     if metadata and "contract_sha256" in metadata:
         identity.update((key, metadata.get(key)) for key in _CONTRACT_IDENTITY)
     return identity
@@ -371,12 +577,17 @@ def run_identity(args: argparse.Namespace, metadata: dict | None = None) -> dict
 def _check_identity(item: dict, identity: dict, line_number: int) -> None:
     recorded = item.get("identity")
     if recorded is None:
-        # Rows written before identities existed. They are accepted for runs
-        # without a contract, so older ledgers stay resumable.
+        # Rows written before identities existed. They are accepted for plain runs
+        # without a contract or noise-bank capture, so older ledgers stay resumable.
         if "contract_sha256" in identity:
             raise ValueError(
                 f"ledger line {line_number} has no run identity, so it cannot be "
                 "shown to match the engine's contract; use a new --results-jsonl"
+            )
+        if identity.get("dump_noise_bank"):
+            raise ValueError(
+                f"ledger line {line_number} has no run identity, so it cannot be "
+                "shown to match --dump-noise-bank capture; use a new --results-jsonl"
             )
         return
     if recorded != identity:
@@ -609,7 +820,7 @@ def load_pi05_libero_policy(
     model_dir,
     *,
     precision: str,
-    model_type: str = "pi05",
+    model_type: str | None = "pi05",
     device: str = "cuda:0",
     action_dim: int | None = LIBERO_ACTION_DIM,
     image_keys=None,
@@ -920,7 +1131,8 @@ def run_episode(
     warm_noise_checksum = None
     rng = np.random.default_rng(seed + 1_000_003 * task_id + 10_007 * trial_id)
 
-    while action_steps < (MAX_STEPS if max_steps is None else max_steps):
+    step_limit = MAX_STEPS if max_steps is None else max_steps
+    while action_steps < step_limit:
         if not action_plan:
             preprocess_started = time.perf_counter()
             images = libero_images(
@@ -951,7 +1163,7 @@ def run_episode(
                     warm_noise_checksum = float(np.abs(noise).sum())
 
             if recorder is not None:
-                dumped_noise = recorder.record(
+                dumped_noise = recorder.begin_chunk(
                     images=images,
                     state=state,
                     prompt=prompt,
@@ -960,6 +1172,7 @@ def run_episode(
                     trial_id=trial_id,
                     replan=replans,
                     action_step=action_steps,
+                    replan_steps=replan_steps,
                 )
                 if dumped_noise is not None:
                     noise = dumped_noise
@@ -1036,6 +1249,10 @@ def run_episode(
         action = action_plan.popleft()
         observation, _, done, _ = env.step(action.tolist())
         action_steps += 1
+        if recorder is not None:
+            recorder.note_action_step()
+            if not action_plan or done or action_steps >= step_limit:
+                recorder.finish_chunk()
         if trace is not None:
             trace["executed_actions"].append(action.tolist())
         if done:
@@ -1430,13 +1647,13 @@ def main(argv=None) -> None:
                 "--warm-start is currently defined for PI0.5 flow policies only"
             )
         if args.dump_observations is not None:
+            if backend.model_type in _GR00T_TYPES:
+                raise ValueError(
+                    "--dump-observations is not supported for named-state models "
+                    f"such as {backend.model_type!r}"
+                )
             noise_shape = None
             if args.dump_noise_bank is not None:
-                if backend.model_type in _GR00T_TYPES:
-                    raise ValueError(
-                        "--dump-noise-bank is not supported for named-state models "
-                        f"such as {backend.model_type!r}"
-                    )
                 noise_shape = _dump_noise_shape(backend.metadata)
             recorder = ObservationRecorder(
                 args.dump_observations,
@@ -1512,9 +1729,9 @@ def main(argv=None) -> None:
                                 record["attempt"] = attempt
                                 record["precision"] = args.precision
                                 record["identity"] = identity
-                                append_record(args.results_jsonl, record)
                                 if recorder is not None:
                                     recorder.flush_noise_bank()
+                                append_record(args.results_jsonl, record)
                                 ledger[(name, task_id, trial_id)] = record
                                 write_summary(
                                     args.summary_json,

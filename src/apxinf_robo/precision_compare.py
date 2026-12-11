@@ -76,6 +76,8 @@ class PairedSample:
     noise: np.ndarray
     observation_sha256: str
     noise_sha256: str
+    executed_steps: int | None = None
+    replan_steps: int | None = None
 
 
 def validate_noise(
@@ -101,11 +103,55 @@ def _open_npz(path: Path, *, label: str) -> np.lib.npyio.NpzFile:
         raise ContractError(f"{label} file not found: {path}")
     try:
         loaded = np.load(path, allow_pickle=False)
-    except (OSError, ValueError, zipfile.BadZipFile) as exc:
+    except (OSError, ValueError, EOFError, zipfile.BadZipFile) as exc:
         raise ContractError(f"cannot read {label} archive {path}: {exc}") from exc
     if not isinstance(loaded, np.lib.npyio.NpzFile):
         raise ContractError(f"{label} {path} must be an .npz archive, not a single array")
     return loaded
+
+
+def _load_capture_manifest(manifest_path: Path) -> dict[str, dict[str, Any]]:
+    """Parse ``manifest.jsonl`` written by ``eval-libero --dump-observations``."""
+    entries: dict[str, dict[str, Any]] = {}
+    try:
+        lines = manifest_path.read_text(encoding="utf-8").splitlines()
+    except OSError as exc:
+        raise ContractError(f"cannot read capture manifest {manifest_path}: {exc}") from exc
+    for line_no, raw in enumerate(lines, 1):
+        if not raw.strip():
+            continue
+        try:
+            item = json.loads(raw)
+        except ValueError as exc:
+            raise ContractError(
+                f"invalid JSON in capture manifest {manifest_path} line {line_no}: {exc}"
+            ) from exc
+        if not isinstance(item, dict):
+            raise ContractError(
+                f"capture manifest {manifest_path} line {line_no} must be a JSON object"
+            )
+        sample_id = item.get("sample_id")
+        if not isinstance(sample_id, str) or not sample_id:
+            raise ContractError(
+                f"capture manifest {manifest_path} line {line_no} has invalid sample_id {sample_id!r}"
+            )
+        previous = entries.get(sample_id)
+        if previous is not None and previous != item:
+            raise ContractError(
+                f"capture manifest {manifest_path} has conflicting entries for {sample_id!r}"
+            )
+        entries[sample_id] = item
+    return entries
+
+
+def _validate_positive_int_field(
+    value: Any, *, field_name: str, context: str
+) -> int:
+    if isinstance(value, bool) or not isinstance(value, int) or value < 1:
+        raise ContractError(
+            f"{context} field {field_name!r} must be a positive integer, got {value!r}"
+        )
+    return value
 
 
 def _optional_int(
@@ -134,6 +180,7 @@ def load_paired_samples(
     state_dim: int,
     horizon: int,
     model_action_dim: int,
+    executed_prefix: int | None = None,
 ) -> list[PairedSample]:
     """Load explicit sample ids; never choose, broadcast, or regenerate noise."""
     names = list(sample_ids)
@@ -150,6 +197,10 @@ def load_paired_samples(
 
     root = Path(observation_dir)
     bank_path = Path(noise_path)
+    manifest_path = root / "manifest.jsonl"
+    manifest_entries = (
+        _load_capture_manifest(manifest_path) if manifest_path.is_file() else None
+    )
     selected_keys: list[str] = []
     samples: list[PairedSample] = []
     with _open_npz(bank_path, label="noise bank") as bank:
@@ -193,14 +244,25 @@ def load_paired_samples(
                     f"noise key {key!r} is reused by multiple sample ids"
                 )
             selected_keys.append(key)
+            try:
+                raw_noise = np.array(bank[key])
+            except (OSError, ValueError, EOFError, zipfile.BadZipFile) as exc:
+                raise ContractError(
+                    f"cannot read noise entry {key!r} from {bank_path}: {exc}"
+                ) from exc
             noise = validate_noise(
-                np.array(bank[key]), horizon=horizon, model_action_dim=model_action_dim
+                raw_noise, horizon=horizon, model_action_dim=model_action_dim
             )
             observation_path = root / f"{name}.npz"
             if not observation_path.is_file():
                 raise ContractError(f"missing observation file {observation_path}")
             with _open_npz(observation_path, label=f"observation {name!r}") as data:
-                observation = {k: np.array(data[k]) for k in data.files}
+                try:
+                    observation = {k: np.array(data[k]) for k in data.files}
+                except (OSError, ValueError, EOFError, zipfile.BadZipFile) as exc:
+                    raise ContractError(
+                        f"cannot read observation {name!r} array data: {exc}"
+                    ) from exc
             required = [*image_keys, state_key, prompt_key]
             missing = [k for k in required if k not in observation]
             if missing:
@@ -234,14 +296,76 @@ def load_paired_samples(
                 raise ContractError(
                     f"observation {name!r} prompt must be a scalar string"
                 )
+            obs_sha256 = sha256_file(observation_path)
+            noise_sha256 = sha256_array(noise)
+            executed_steps: int | None = None
+            replan_steps: int | None = None
+            if manifest_entries is not None:
+                entry = manifest_entries.get(name)
+                if entry is None:
+                    raise ContractError(
+                        f"sample_id {name!r} is missing from capture manifest {manifest_path}"
+                    )
+                recorded_path = entry.get("path")
+                if recorded_path is not None and str(recorded_path) != observation_path.name:
+                    raise ContractError(
+                        f"capture manifest {manifest_path} maps {name!r} to {recorded_path!r}, "
+                        f"expected {observation_path.name!r}"
+                    )
+                recorded_obs_sha = entry.get("sha256")
+                if not isinstance(recorded_obs_sha, str) or recorded_obs_sha != obs_sha256:
+                    raise ContractError(
+                        f"observation {name!r} sha256 {obs_sha256} disagrees with capture "
+                        f"manifest {manifest_path} ({recorded_obs_sha!r})"
+                    )
+                recorded_noise_sha = entry.get("noise_sha256")
+                if recorded_noise_sha is not None and (
+                    not isinstance(recorded_noise_sha, str)
+                    or recorded_noise_sha != noise_sha256
+                ):
+                    raise ContractError(
+                        f"noise for {name!r} sha256 {noise_sha256} disagrees with capture "
+                        f"manifest {manifest_path} ({recorded_noise_sha!r})"
+                    )
+                if entry.get("replan_steps") is not None:
+                    replan_steps = _validate_positive_int_field(
+                        entry["replan_steps"],
+                        field_name="replan_steps",
+                        context=f"capture manifest sample {name!r}",
+                    )
+                if entry.get("executed_steps") is not None:
+                    executed_steps = _validate_positive_int_field(
+                        entry["executed_steps"],
+                        field_name="executed_steps",
+                        context=f"capture manifest sample {name!r}",
+                    )
+                    if replan_steps is not None and executed_steps > replan_steps:
+                        raise ContractError(
+                            f"capture manifest sample {name!r} executed_steps ({executed_steps}) "
+                            f"exceeds replan_steps ({replan_steps})"
+                        )
+                    if executed_steps > int(horizon):
+                        raise ContractError(
+                            f"capture manifest sample {name!r} executed_steps ({executed_steps}) "
+                            f"exceeds horizon ({horizon})"
+                        )
+                    if executed_prefix is not None and executed_steps > int(executed_prefix):
+                        raise ContractError(
+                            f"sample {name!r} executed {executed_steps} simulator steps, "
+                            f"exceeding --executed-prefix {executed_prefix}; pass "
+                            f"--executed-prefix {executed_steps} (or larger) so executed "
+                            "actions are not omitted"
+                        )
             samples.append(
                 PairedSample(
                     sample_id=name,
                     path=observation_path,
                     observation=observation,
                     noise=noise,
-                    observation_sha256=sha256_file(observation_path),
-                    noise_sha256=sha256_array(noise),
+                    observation_sha256=obs_sha256,
+                    noise_sha256=noise_sha256,
+                    executed_steps=executed_steps,
+                    replan_steps=replan_steps,
                 )
             )
     return samples
@@ -304,18 +428,29 @@ def checkpoint_manifest(
     tokenizer_path: str | Path | None = None,
     norm_stats: str | Path | None = None,
     norm_key: str = "actions",
+    discrete_state: bool = False,
+    state_norm_key: str = "state",
     horizon: int = 50,
     model_action_dim: int = 32,
     valid_action_dim: int = 7,
 ) -> dict[str, Any]:
-    """Fail-closed, weight-free checkpoint/tokenizer/normalization preflight."""
+    """Fail-closed, weight-free checkpoint/tokenizer/normalization preflight.
+
+    Mirrors :meth:`apxinf.policies.impls.pi05.Pi05Policy.from_pretrained` for
+    declared layouts (``openpi_pytorch`` / ``lerobot``) and flat native
+    directories so preflight accepts every configuration the pinned loader
+    accepts while refusing identity-passthrough action normalization.
+    """
     from .engine import require_apxinf
 
     require_apxinf()
     from apxinf.checkpoints import (
         OPENPI_PYTORCH,
         CheckpointError,
+        OpenPINormalizationError,
         detect_checkpoint,
+        has_layout_metadata,
+        load_normalization_plan,
         resolve_tokenizer,
     )
     from apxinf.checkpoints.descriptor import (
@@ -326,13 +461,21 @@ def checkpoint_manifest(
     root = Path(model_dir)
     if not root.is_dir():
         raise ContractError(f"checkpoint directory {root} does not exist")
-    try:
-        layout = detect_checkpoint(root, norm_stats=norm_stats, norm_key=norm_key)
-    except CheckpointError as exc:
-        raise ContractError(str(exc)) from exc
+    effective_state_key = state_norm_key if discrete_state else None
+    layout = None
+    if has_layout_metadata(root):
+        try:
+            layout = detect_checkpoint(
+                root,
+                norm_stats=norm_stats,
+                norm_key=norm_key,
+                state_norm_key=effective_state_key,
+            )
+        except CheckpointError as exc:
+            raise ContractError(str(exc)) from exc
 
     config_path = root / "config.json"
-    if layout.format == OPENPI_PYTORCH:
+    if layout is not None and layout.format == OPENPI_PYTORCH:
         actual_horizon = _optional_int(
             layout.arch, ("action_horizon",), 50, "action_horizon"
         )
@@ -353,16 +496,17 @@ def checkpoint_manifest(
                     f"checkpoint config {config_path} must be a JSON object"
                 )
             config = loaded_cfg
+        layout_arch = layout.arch if layout is not None else {}
         actual_horizon = _optional_int(
             config,
             ("chunk_size", "action_horizon"),
-            _optional_int(layout.arch, ("action_horizon",), 50, "action_horizon"),
+            _optional_int(layout_arch, ("action_horizon",), 50, "action_horizon"),
             "action_horizon",
         )
         actual_model_dim = _optional_int(
             config,
             ("max_action_dim", "action_dim"),
-            _optional_int(layout.arch, ("action_dim",), 32, "model_action_dim"),
+            _optional_int(layout_arch, ("action_dim",), 32, "model_action_dim"),
             "model_action_dim",
         )
     if actual_horizon < 1 or int(horizon) < 1 or int(horizon) > actual_horizon:
@@ -374,16 +518,37 @@ def checkpoint_manifest(
             f"checkpoint model_action_dim {actual_model_dim}, expected {model_action_dim}"
         )
 
-    plan = layout.normalization
+    plan = layout.normalization if layout is not None else None
+    flat_stats_path: Path | None = None
+    if plan is None:
+        stats_path = (
+            Path(norm_stats)
+            if norm_stats is not None
+            else root / "norm_stats.json"
+        )
+        if stats_path.is_file():
+            try:
+                plan = load_normalization_plan(
+                    stats_path,
+                    action_key=norm_key,
+                    state_key=effective_state_key,
+                )
+            except OpenPINormalizationError as exc:
+                raise ContractError(str(exc)) from exc
+            flat_stats_path = stats_path
+        elif norm_stats is not None:
+            raise ContractError(f"norm_stats path {stats_path} does not exist")
+
     spec = None if plan is None else plan.action
     if spec is None or spec.mode == IDENTITY or spec.status != RESOLVED:
         raise ContractError(
             "checkpoint has no resolved action normalization statistics; "
             "identity passthrough is not accepted as policy_actions"
         )
-    if spec.width != int(valid_action_dim):
+    if int(valid_action_dim) <= 0 or int(valid_action_dim) > spec.width:
         raise ContractError(
-            f"action normalization width {spec.width}, expected {valid_action_dim}"
+            f"action normalization width {spec.width} cannot satisfy "
+            f"valid_action_dim {valid_action_dim}"
         )
 
     try:
@@ -394,8 +559,11 @@ def checkpoint_manifest(
     if norm_stats is not None:
         normalization_source = Path(norm_stats)
         norm_stats_path = str(normalization_source.resolve())
-    elif layout.norm_stats is not None:
+    elif layout is not None and layout.norm_stats is not None:
         normalization_source = Path(layout.norm_stats)
+        norm_stats_path = str(normalization_source.resolve())
+    elif flat_stats_path is not None:
+        normalization_source = flat_stats_path
         norm_stats_path = str(normalization_source.resolve())
     else:
         # LeRobot processor sidecar (.safetensors): hash the sidecar file for audit,
@@ -418,11 +586,12 @@ def checkpoint_manifest(
     weights = (
         Path(checkpoint)
         if checkpoint is not None
-        else (layout.weights or root / "model.safetensors")
+        else ((layout.weights if layout is not None else None) or root / "model.safetensors")
     )
     if not weights.is_file():
         raise ContractError(f"checkpoint weights not found: {weights}")
 
+    layout_format = layout.format if layout is not None else "native"
     files: dict[str, dict[str, Any]] = {}
     audit_files = [
         ("checkpoint", weights),
@@ -432,7 +601,7 @@ def checkpoint_manifest(
         ("normalization", normalization_source),
         ("tokenizer", tokenizer),
     ]
-    if layout.format != OPENPI_PYTORCH:
+    if layout_format != OPENPI_PYTORCH:
         audit_files.insert(1, ("config", config_path))
     for label, file_path in audit_files:
         if file_path.is_file():
@@ -443,10 +612,11 @@ def checkpoint_manifest(
             }
     return {
         "model_dir": str(root.resolve()),
-        "layout": layout.format,
+        "layout": layout_format,
         "action_horizon": actual_horizon,
         "model_action_dim": actual_model_dim,
-        "valid_action_dim": spec.width,
+        "valid_action_dim": int(valid_action_dim),
+        "action_stats_width": int(spec.width),
         "normalization_mode": spec.mode,
         "normalization_status": spec.status,
         "norm_stats_path": norm_stats_path,
@@ -618,14 +788,17 @@ class SampleRecord:
 
     ``arrays`` maps an action domain to ``[horizon, width]`` float actions;
     ``hashes`` carries whatever inputs the producer can vouch for
-    (``observation`` / ``noise`` / ``state``), so a pair that did not see the same
-    inputs is rejected instead of being silently compared.
+    (``observation`` / ``noise`` / ``state`` / ``run_id``), so a pair that did
+    not see the same inputs or same paired run is rejected instead of being
+    silently compared. ``executed_steps`` records how many steps the simulator
+    actually executed from this chunk when known from the capture manifest.
     """
 
     sample_id: str
     precision: str
     arrays: Mapping[str, np.ndarray]
     hashes: Mapping[str, str] = field(default_factory=dict)
+    executed_steps: int | None = None
 
 
 def sha256_file(path: str | Path) -> str:
@@ -699,6 +872,25 @@ def validate_contract(
                         f"{values.shape}, expected {(contract.horizon, width)}"
                     )
 
+            if record.executed_steps is not None:
+                steps = _validate_positive_int_field(
+                    record.executed_steps,
+                    field_name="executed_steps",
+                    context=f"{side} sample {record.sample_id!r}",
+                )
+                if steps > contract.horizon:
+                    raise ContractError(
+                        f"{side} sample {record.sample_id!r} executed_steps ({steps}) "
+                        f"exceeds horizon ({contract.horizon})"
+                    )
+                if steps > contract.executed_prefix:
+                    raise ContractError(
+                        f"{side} sample {record.sample_id!r} executed {steps} simulator "
+                        f"steps, exceeding executed_prefix ({contract.executed_prefix}); "
+                        f"pass --executed-prefix {steps} (or larger) so executed actions "
+                        "are not omitted"
+                    )
+
     if [r.sample_id for r in baseline] != [r.sample_id for r in candidate]:
         raise ContractError("sample order differs between the two bundles")
     for base, cand in zip(baseline, candidate):
@@ -706,6 +898,17 @@ def validate_contract(
             raise ContractError(
                 f"sample {base.sample_id!r} carries different domains: "
                 f"{sorted(base.arrays)} vs {sorted(cand.arrays)}"
+            )
+        if base.executed_steps != cand.executed_steps:
+            raise ContractError(
+                f"sample {base.sample_id!r} executed_steps differ: "
+                f"{base.executed_steps!r} vs {cand.executed_steps!r}"
+            )
+        if base.hashes.get("run_id") != cand.hashes.get("run_id"):
+            raise ContractError(
+                f"sample {base.sample_id!r} run_id differs "
+                f"({base.hashes.get('run_id')!r} vs {cand.hashes.get('run_id')!r}); "
+                "the two bundles were not produced by the same paired run"
             )
         if dict(base.hashes) != dict(cand.hashes):
             raise ContractError(
@@ -730,10 +933,11 @@ def _class_counts(classes: np.ndarray) -> dict[str, int]:
 def _stats(diff: np.ndarray) -> dict[str, Any]:
     finite = np.isfinite(diff)
     good = int(finite.sum())
-    if good == 0:
+    non_finite = int(diff.size) - good
+    if good == 0 or non_finite > 0:
         return {
-            "n": 0,
-            "non_finite": int(diff.size),
+            "n": good,
+            "non_finite": non_finite,
             "mae": None,
             "rmse": None,
             "max_abs": None,
@@ -741,38 +945,92 @@ def _stats(diff: np.ndarray) -> dict[str, Any]:
         }
     values = diff[finite]
     magnitude = np.abs(values)
+    max_abs = float(magnitude.max())
+    mae = float(magnitude.mean())
+    bias = float(values.mean())
+    if max_abs == 0.0:
+        rmse = 0.0
+    else:
+        scaled = magnitude / max_abs
+        rmse = float(max_abs * np.sqrt(np.mean(scaled * scaled)))
+    if not all(math.isfinite(metric) for metric in (mae, rmse, max_abs, bias)):
+        return {
+            "n": good,
+            "non_finite": int(diff.size),
+            "mae": None,
+            "rmse": None,
+            "max_abs": None,
+            "bias": None,
+        }
     return {
         "n": good,
-        "non_finite": int(diff.size) - good,
-        "mae": float(magnitude.mean()),
-        "rmse": float(np.sqrt(np.mean(values * values))),
-        "max_abs": float(magnitude.max()),
-        "bias": float(values.mean()),
+        "non_finite": 0,
+        "mae": mae,
+        "rmse": rmse,
+        "max_abs": max_abs,
+        "bias": bias,
     }
 
 
 def _per_dim_mae(window: np.ndarray) -> list[float | None]:
-    mae = []
+    mae: list[float | None] = []
     for index in range(window.shape[-1]):
         column = window[:, :, index]
-        finite = np.isfinite(column)
-        mae.append(float(np.abs(column[finite]).mean()) if finite.any() else None)
+        if column.size == 0 or not np.isfinite(column).all():
+            mae.append(None)
+            continue
+        value = float(np.abs(column).mean())
+        mae.append(value if math.isfinite(value) else None)
     return mae
 
 
-def _control_groups(window: np.ndarray) -> dict[str, Any] | None:
-    """Group MAE/RMSE over the command semantics, when the width covers all three."""
-    if window.shape[-1] < CONTROL_GROUPS[-1][2]:
+def _control_groups(
+    window: np.ndarray, contract: ComparisonContract
+) -> dict[str, Any] | None:
+    """Group MAE/RMSE over command semantics aligned with ``contract.gripper_dim``.
+
+    Uses the standard 7-DoF Franka/LIBERO split (translation/rotation/gripper)
+    when ``valid_action_dim == 7`` and ``gripper_dim == 6``. For custom action
+    layouts or custom ``gripper_dim``, derives ``gripper_command`` directly from
+    ``contract.gripper_dim`` and groups the remaining dimensions under
+    ``non_gripper_command`` so group diagnostics always match the sign check.
+    """
+    width = window.shape[-1]
+    if width < 1 or not 0 <= contract.gripper_dim < width:
         return None
-    groups = {}
-    for name, low, high in CONTROL_GROUPS:
-        stats = _stats(window[:, :, low:high])
-        groups[name] = {
-            "dims": [low, high],
+    if contract.valid_action_dim == 7 and contract.gripper_dim == 6 and width == 7:
+        groups = {}
+        for name, low, high in CONTROL_GROUPS:
+            stats = _stats(window[:, :, low:high])
+            groups[name] = {
+                "dims": [low, high],
+                **{
+                    key: stats[key]
+                    for key in ("n", "non_finite", "mae", "rmse", "max_abs")
+                },
+            }
+        return groups
+
+    groups: dict[str, Any] = {}
+    gripper_idx = contract.gripper_dim
+    non_gripper = [idx for idx in range(width) if idx != gripper_idx]
+    if non_gripper:
+        non_gripper_stats = _stats(window[:, :, non_gripper])
+        groups["non_gripper_command"] = {
+            "indices": non_gripper,
             **{
-                key: stats[key] for key in ("n", "non_finite", "mae", "rmse", "max_abs")
+                key: non_gripper_stats[key]
+                for key in ("n", "non_finite", "mae", "rmse", "max_abs")
             },
         }
+    gripper_stats = _stats(window[:, :, gripper_idx : gripper_idx + 1])
+    groups["gripper_command"] = {
+        "dims": [gripper_idx, gripper_idx + 1],
+        **{
+            key: gripper_stats[key]
+            for key in ("n", "non_finite", "mae", "rmse", "max_abs")
+        },
+    }
     return groups
 
 
@@ -780,14 +1038,15 @@ def _domain_block(
     base: np.ndarray, cand: np.ndarray, contract: ComparisonContract
 ) -> dict[str, Any]:
     valid = min(contract.valid_action_dim, base.shape[-1])
-    diff = cand.astype(np.float64) - base.astype(np.float64)
+    with np.errstate(over="ignore", invalid="ignore"):
+        diff = cand.astype(np.float64) - base.astype(np.float64)
     slices = {}
     for name, (low, high) in contract.slices().items():
         window = diff[:, low:high, :valid]
         slices[name] = {
             "rows": [low, high],
             **_stats(window),
-            "groups": _control_groups(window),
+            "groups": _control_groups(window, contract),
             "per_dim_mae": _per_dim_mae(window),
         }
 
@@ -795,11 +1054,16 @@ def _domain_block(
     if diff.shape[-1] > valid:
         pad = diff[:, :, valid:]
         finite = np.isfinite(pad)
+        pad_non_finite = int(pad.size - finite.sum())
         padding = {
             "dims": [valid, diff.shape[-1]],
             "count": int(diff.shape[-1] - valid),
-            "max_abs": float(np.abs(pad[finite]).max()) if finite.any() else None,
-            "non_finite": int(pad.size - finite.sum()),
+            "max_abs": (
+                float(np.abs(pad).max())
+                if pad_non_finite == 0 and pad.size > 0
+                else None
+            ),
+            "non_finite": pad_non_finite,
         }
     return {
         "width": int(diff.shape[-1]),
@@ -882,11 +1146,19 @@ def compare_outputs(
 
     samples = []
     for base, cand in zip(baseline, candidate):
-        finite = all(
-            np.isfinite(np.asarray(v)).all()
-            for r in (base, cand)
-            for v in r.arrays.values()
-        )
+        finite = True
+        for domain in base.arrays:
+            base_arr = np.asarray(base.arrays[domain], dtype=np.float64)
+            cand_arr = np.asarray(cand.arrays[domain], dtype=np.float64)
+            with np.errstate(over="ignore", invalid="ignore"):
+                diff_arr = cand_arr - base_arr
+            if (
+                not np.isfinite(base_arr).all()
+                or not np.isfinite(cand_arr).all()
+                or not np.isfinite(diff_arr).all()
+            ):
+                finite = False
+                break
         sample_domains = {
             domain: _domain_block(
                 np.asarray(base.arrays[domain])[None, ...],
@@ -994,21 +1266,53 @@ def write_report(report: Mapping[str, Any], path: str | Path) -> None:
         raise
 
 
-def save_bundle(path: str | Path, records: Sequence[SampleRecord]) -> None:
+def save_bundle(
+    path: str | Path,
+    records: Sequence[SampleRecord],
+    *,
+    run_id: str | None = None,
+) -> None:
     """One ``.npz`` per precision: ``<sample_id>|<domain>`` plus a JSON ``meta``."""
     target = Path(path)
     target.parent.mkdir(parents=True, exist_ok=True)
+    if run_id is not None and (not isinstance(run_id, str) or not run_id):
+        raise ContractError(f"bundle run_id must be a non-empty string, got {run_id!r}")
+    inferred_run_ids = {
+        record.hashes["run_id"]
+        for record in records
+        if isinstance(record.hashes.get("run_id"), str) and record.hashes["run_id"]
+    }
+    if run_id is None and len(inferred_run_ids) == 1 and all(
+        "run_id" in record.hashes for record in records
+    ):
+        run_id = next(iter(inferred_run_ids))
+
     payload: dict[str, np.ndarray] = {}
-    meta = {"schema": SCHEMA_VERSION, "records": []}
+    meta: dict[str, Any] = {"schema": SCHEMA_VERSION, "records": []}
+    if run_id is not None:
+        meta["run_id"] = run_id
     for record in records:
-        meta["records"].append(
-            {
-                "sample_id": record.sample_id,
-                "precision": record.precision,
-                "hashes": dict(record.hashes),
-                "domains": sorted(record.arrays),
-            }
-        )
+        hashes = dict(record.hashes)
+        if run_id is not None:
+            existing = hashes.get("run_id")
+            if existing is not None and existing != run_id:
+                raise ContractError(
+                    f"record {record.sample_id!r} run_id {existing!r} conflicts with bundle run_id {run_id!r}"
+                )
+            hashes["run_id"] = run_id
+        entry: dict[str, Any] = {
+            "sample_id": record.sample_id,
+            "precision": record.precision,
+            "hashes": hashes,
+            "domains": sorted(record.arrays),
+        }
+        if record.executed_steps is not None:
+            entry["executed_steps"] = _validate_positive_int_field(
+                record.executed_steps,
+                field_name="executed_steps",
+                context=f"record {record.sample_id!r}",
+            )
+        meta["records"].append(entry)
         for domain, array in record.arrays.items():
             payload[f"{record.sample_id}|{domain}"] = np.ascontiguousarray(array)
     payload["meta"] = np.asarray(json.dumps(meta, sort_keys=True, allow_nan=False))
@@ -1029,7 +1333,7 @@ def load_bundle(path: str | Path) -> list[SampleRecord]:
             raise ContractError(f"bundle {path} is missing metadata")
         try:
             meta = json.loads(str(data["meta"]))
-        except ValueError as exc:
+        except (OSError, ValueError, EOFError, zipfile.BadZipFile) as exc:
             raise ContractError(f"bundle {path} has invalid JSON metadata: {exc}") from exc
         if not isinstance(meta, dict):
             raise ContractError(f"bundle {path} metadata must be a JSON object")
@@ -1037,6 +1341,13 @@ def load_bundle(path: str | Path) -> list[SampleRecord]:
             raise ContractError(
                 f"bundle {path} has schema {meta.get('schema')!r}, "
                 f"expected {SCHEMA_VERSION!r}"
+            )
+        bundle_run_id = meta.get("run_id")
+        if bundle_run_id is not None and (
+            not isinstance(bundle_run_id, str) or not bundle_run_id
+        ):
+            raise ContractError(
+                f"bundle {path} has invalid run_id {bundle_run_id!r}"
             )
         raw_records = meta.get("records")
         if not isinstance(raw_records, list):
@@ -1050,6 +1361,7 @@ def load_bundle(path: str | Path) -> list[SampleRecord]:
             precision = item.get("precision")
             domains = item.get("domains")
             hashes = item.get("hashes")
+            raw_executed_steps = item.get("executed_steps")
             if not isinstance(sample_id, str) or not sample_id:
                 raise ContractError(
                     f"bundle {path} record[{idx}] has invalid sample_id {sample_id!r}"
@@ -1068,6 +1380,24 @@ def load_bundle(path: str | Path) -> list[SampleRecord]:
                 raise ContractError(
                     f"bundle {path} record[{idx}] hashes must be a mapping"
                 )
+            parsed_hashes = dict(hashes) if hashes is not None else {}
+            if bundle_run_id is not None:
+                record_run_id = parsed_hashes.get("run_id")
+                if record_run_id is not None and record_run_id != bundle_run_id:
+                    raise ContractError(
+                        f"bundle {path} record[{idx}] run_id {record_run_id!r} disagrees "
+                        f"with bundle run_id {bundle_run_id!r}"
+                    )
+                parsed_hashes["run_id"] = bundle_run_id
+            executed_steps = (
+                None
+                if raw_executed_steps is None
+                else _validate_positive_int_field(
+                    raw_executed_steps,
+                    field_name="executed_steps",
+                    context=f"bundle {path} record[{idx}]",
+                )
+            )
             arrays = {}
             for domain in domains:
                 key = f"{sample_id}|{domain}"
@@ -1075,13 +1405,19 @@ def load_bundle(path: str | Path) -> list[SampleRecord]:
                     raise ContractError(
                         f"bundle {path} is missing array {key!r} declared in metadata"
                     )
-                arrays[domain] = np.array(data[key])
+                try:
+                    arrays[domain] = np.array(data[key])
+                except (OSError, ValueError, EOFError, zipfile.BadZipFile) as exc:
+                    raise ContractError(
+                        f"bundle {path} cannot read array {key!r}: {exc}"
+                    ) from exc
             records.append(
                 SampleRecord(
                     sample_id=sample_id,
                     precision=precision,
                     arrays=arrays,
-                    hashes=dict(hashes) if hashes is not None else {},
+                    hashes=parsed_hashes,
+                    executed_steps=executed_steps,
                 )
             )
     return records
