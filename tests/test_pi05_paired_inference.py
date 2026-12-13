@@ -33,6 +33,7 @@ from apxinf_robo.precision_compare import (
     engine_precision,
     load_paired_samples,
     repeatability_block,
+    resolve_published_run,
     validate_noise,
     verify_noise_echo,
 )
@@ -652,7 +653,8 @@ def test_run_command_pairs_fake_policies(tmp_path: Path, monkeypatch) -> None:
         "executed_prefix"
     ]["mae"] == pytest.approx(3.0 / 7.0 * 0.125)
 
-    # Passing a .json file path to --out writes bundles into its parent directory.
+    # Passing a .json file path to --out publishes generation bundles under its parent
+    # runs/<run_id>/ directory and commits the explicit .json path as the atomic pointer.
     json_out = tmp_path / "json_target" / "custom_report.json"
     paired_json = parser.parse_args(
         [
@@ -665,7 +667,10 @@ def test_run_command_pairs_fake_policies(tmp_path: Path, monkeypatch) -> None:
     )
     assert cli.cmd_run(paired_json) == cli.EXIT_OK
     assert json_out.is_file()
-    assert (json_out.parent / "baseline_bf16.npz").is_file()
+    published_json = resolve_published_run(json_out)
+    assert published_json.baseline_path.is_file()
+    assert published_json.candidate_path.is_file()
+    assert published_json.report_path.is_file()
 
     repeated = parser.parse_args(
         [
@@ -825,6 +830,32 @@ def test_checkpoint_manifest_supports_native_flat_mean_std_state_and_sliced_32d_
     native_cfg = checkpoint_manifest(flat, discrete_state=False, valid_action_dim=7)
     assert native_cfg["layout"] == "native"
     assert "config" in native_cfg["files"]
+
+    # External --checkpoint resolves config.json from the external checkpoint directory.
+    ext_ckpt_dir = tmp_path / "external_ckpt"
+    ext_ckpt_dir.mkdir()
+    (ext_ckpt_dir / "model.safetensors").write_bytes(b"external-weights")
+    (ext_ckpt_dir / "config.json").write_text(
+        json.dumps(
+            {
+                "action_dim": 32,
+                "action_horizon": 10,
+                "paligemma_variant": "gemma_2b",
+            }
+        ),
+        encoding="utf-8",
+    )
+    ext_manifest = checkpoint_manifest(
+        flat,
+        checkpoint=ext_ckpt_dir / "model.safetensors",
+        discrete_state=False,
+        horizon=10,
+        valid_action_dim=7,
+    )
+    assert ext_manifest["action_horizon"] == 10
+    assert ext_manifest["files"]["config"]["path"] == str(
+        (ext_ckpt_dir / "config.json").resolve()
+    )
 
     # Too-narrow action stats (< valid_action_dim) still fail closed.
     narrow = tmp_path / "narrow"
@@ -1036,21 +1067,18 @@ def test_interrupted_rerun_preserves_prior_bundles_and_releases_baseline_before_
     )
 
     # Run 2 (same --out): baseline changes to 1.0, candidate fails to load -> exit 2.
-    # Prior baseline bundle MUST NOT be overwritten, so offline compare still exits 3.
+    # Prior published generation MUST remain intact, so offline compare --run still exits 3.
+    gen1 = resolve_published_run(out_dir)
+    assert gen1.run_id == run1_id
     state["phase"] = "run2_fail_candidate"
     assert cli.main(run_argv) == cli.EXIT_INFER
     assert baseline_alive_at_candidate_load == [False, False]
+    assert resolve_published_run(out_dir).run_id == run1_id
     offline_exit = cli.main(
         [
             "compare",
-            "--baseline",
-            str(out_dir / "baseline_bf16.npz"),
-            "--candidate",
-            str(out_dir / "candidate_fp8_static.npz"),
-            "--baseline-precision",
-            "bf16",
-            "--candidate-precision",
-            "fp8_static",
+            "--run",
+            str(out_dir),
             "--max-prefix-mae",
             "0.0",
             "--out",
@@ -1080,6 +1108,7 @@ def test_interrupted_rerun_preserves_prior_bundles_and_releases_baseline_before_
         )
         == cli.EXIT_OK
     )
+    gen3 = resolve_published_run(out_dir3)
     report3 = json.loads((out_dir3 / "report.json").read_text(encoding="utf-8"))
     resolved3 = report3["pairing"]["resolved_assets"]["candidate"]
     assert resolved3["calibration"]["source"] == "explicit"
@@ -1097,9 +1126,9 @@ def test_interrupted_rerun_preserves_prior_bundles_and_releases_baseline_before_
             [
                 "compare",
                 "--baseline",
-                str(out_dir3 / "baseline_bf16.npz"),
+                str(gen3.baseline_path),
                 "--candidate",
-                str(out_dir / "candidate_fp8_static.npz"),
+                str(gen1.candidate_path),
                 "--baseline-precision",
                 "bf16",
                 "--candidate-precision",
@@ -1111,4 +1140,180 @@ def test_interrupted_rerun_preserves_prior_bundles_and_releases_baseline_before_
             ]
         )
         == cli.EXIT_CONTRACT
+    )
+
+
+@needs_apxinf
+def test_atomic_run_publication_fault_injection_at_every_step(
+    tmp_path: Path, monkeypatch
+) -> None:
+    import os as os_mod
+
+    cli = _compare_cli()
+    model, _, tokenizer, stats = _write_assets(tmp_path)
+    observations, bank = _write_pair(tmp_path)
+    state = {"baseline_value": 0.0, "candidate_value": 1.0}
+
+    class PairPolicy:
+        def __init__(self, label: str, value: float):
+            self.value = value
+            self.metadata = {
+                "model_type": "pi05",
+                "action_horizon": 50,
+                "model_action_dim": 32,
+                "action_dim": 7,
+                "model_variant": label,
+                "normalization": {"action": "quantile/resolved"},
+            }
+
+        def infer(self, observation, noise=None):
+            return {
+                "actions": np.full((50, 7), self.value, dtype=np.float32),
+                "normalized_actions": np.zeros((50, 32), dtype=np.float32),
+                "noise": noise.copy(),
+            }
+
+        def close(self):
+            pass
+
+    def fake_load(model_dir, **kwargs):
+        if kwargs["precision"] == "bf16":
+            return PairPolicy("bf16", state["baseline_value"])
+        return PairPolicy("int8_dynamic", state["candidate_value"])
+
+    monkeypatch.setattr(eval_libero, "load_pi05_libero_policy", fake_load)
+    monkeypatch.setattr(
+        cli, "_runtime_manifest", lambda *_args, **_kwargs: {"python": "test"}
+    )
+
+    out_dir = tmp_path / "atomic_pub"
+    run_argv = [
+        "run",
+        "--model-dir",
+        str(model),
+        "--observations",
+        str(observations),
+        "--sample-ids",
+        "s0",
+        "--noise",
+        str(bank),
+        "--tokenizer",
+        str(tokenizer),
+        "--norm-stats",
+        str(stats),
+        "--precisions",
+        "bf16,int8_dynamic",
+        "--max-prefix-mae",
+        "0.0",
+        "--out",
+        str(out_dir),
+    ]
+
+    # Generation 1: failing pair (MAE=1.0 > 0.0 -> EXIT_GATE).
+    assert cli.main(run_argv) == cli.EXIT_GATE
+    gen1 = resolve_published_run(out_dir)
+    assert gen1.report["gates"]["status"] == "failed"
+    assert (
+        cli.main(
+            [
+                "compare",
+                "--run",
+                str(out_dir),
+                "--max-prefix-mae",
+                "0.0",
+                "--out",
+                str(tmp_path / "cmp_gen1"),
+            ]
+        )
+        == cli.EXIT_GATE
+    )
+
+    # Switch to a passing pair (MAE=0.0) and inject a failure at each publication step.
+    state["baseline_value"] = 1.0
+    state["candidate_value"] = 1.0
+
+    def assert_reader_sees_complete_gen1(tag: str) -> None:
+        published = resolve_published_run(out_dir)
+        assert published.run_id == gen1.run_id
+        assert published.report["gates"]["status"] == "failed"
+        assert (
+            cli.main(
+                [
+                    "compare",
+                    "--run",
+                    str(out_dir),
+                    "--max-prefix-mae",
+                    "0.0",
+                    "--out",
+                    str(tmp_path / f"cmp_after_{tag}"),
+                ]
+            )
+            == cli.EXIT_GATE
+        )
+        # No partial orphan generation directory left behind.
+        assert sorted(p.name for p in (out_dir / "runs").iterdir()) == [gen1.run_id]
+
+    real_save_bundle = cli.save_bundle
+    real_write_text = cli._write_text_fsync
+    real_replace = os_mod.replace
+
+    # Step 1 & Step 2: fail 1st save_bundle (baseline), then 2nd save_bundle (candidate).
+    for target_call in (1, 2):
+        count = {"n": 0}
+
+        def fail_save_bundle(*args, _target=target_call, _count=count, **kwargs):
+            _count["n"] += 1
+            if _count["n"] == _target:
+                raise OSError(f"injected save_bundle failure #{_target}")
+            return real_save_bundle(*args, **kwargs)
+
+        with monkeypatch.context() as mp:
+            mp.setattr(cli, "save_bundle", fail_save_bundle)
+            assert cli.main(run_argv) == cli.EXIT_INFER
+        assert_reader_sees_complete_gen1(f"save_bundle_{target_call}")
+
+    # Step 3 & Step 4: fail archived report write, then pointer temp write.
+    for target_call in (1, 2):
+        count = {"n": 0}
+
+        def fail_write_text(*args, _target=target_call, _count=count, **kwargs):
+            _count["n"] += 1
+            if _count["n"] == _target:
+                raise OSError(f"injected report write failure #{_target}")
+            return real_write_text(*args, **kwargs)
+
+        with monkeypatch.context() as mp:
+            mp.setattr(cli, "_write_text_fsync", fail_write_text)
+            assert cli.main(run_argv) == cli.EXIT_INFER
+        assert_reader_sees_complete_gen1(f"write_text_{target_call}")
+
+    # Step 5: fail final atomic pointer os.replace(pointer_tmp, report.json).
+    def fail_pointer_replace(src, dst):
+        if Path(dst) == out_dir / "report.json":
+            raise OSError("injected pointer replace failure")
+        return real_replace(src, dst)
+
+    with monkeypatch.context() as mp:
+        mp.setattr(cli.os, "replace", fail_pointer_replace)
+        assert cli.main(run_argv) == cli.EXIT_INFER
+    assert_reader_sees_complete_gen1("pointer_replace")
+
+    # Unfaulted rerun commits Generation 2 atomically: report and compare --run both pass.
+    assert cli.main(run_argv) == cli.EXIT_OK
+    gen2 = resolve_published_run(out_dir)
+    assert gen2.run_id != gen1.run_id
+    assert gen2.report["gates"]["status"] == "passed"
+    assert (
+        cli.main(
+            [
+                "compare",
+                "--run",
+                str(out_dir),
+                "--max-prefix-mae",
+                "0.0",
+                "--out",
+                str(tmp_path / "cmp_gen2"),
+            ]
+        )
+        == cli.EXIT_OK
     )

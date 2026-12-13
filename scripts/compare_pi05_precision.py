@@ -30,6 +30,7 @@ import json
 import math
 import os
 import platform
+import shutil
 import subprocess
 import sys
 import uuid
@@ -49,6 +50,7 @@ except ModuleNotFoundError:
 
 DOMAINS = _pc.DOMAINS
 PRECISION_ALIASES = _pc.PRECISION_ALIASES
+PUBLISHED_RUN_SCHEMA = _pc.PUBLISHED_RUN_SCHEMA
 ComparisonContract = _pc.ComparisonContract
 ContractError = _pc.ContractError
 SampleRecord = _pc.SampleRecord
@@ -61,6 +63,7 @@ evaluate_gates = _pc.evaluate_gates
 load_bundle = _pc.load_bundle
 load_paired_samples = _pc.load_paired_samples
 repeatability_block = _pc.repeatability_block
+resolve_published_run = _pc.resolve_published_run
 save_bundle = _pc.save_bundle
 sha256_file = _pc.sha256_file
 validate_policy_metadata = _pc.validate_policy_metadata
@@ -104,12 +107,7 @@ def _validate_max_prefix_mae(value: float | None, command: str) -> int | None:
     return None
 
 
-def _finish(
-    report: dict,
-    args: argparse.Namespace,
-    *,
-    staged_bundles: Sequence[tuple[Path, Path]] = (),
-) -> int:
+def _apply_gates(report: dict, args: argparse.Namespace) -> dict:
     gate = evaluate_gates(
         report,
         max_prefix_mae=args.max_prefix_mae,
@@ -141,44 +139,100 @@ def _finish(
         if gate["reasons"]:
             gate["status"] = "failed"
     report["gates"] = gate
-    out = Path(args.out)
-    report_target = out / "report.json" if out.suffix != ".json" else out
-    if staged_bundles:
-        report_target.parent.mkdir(parents=True, exist_ok=True)
-        report_tmp = report_target.with_name(
-            f".{report_target.name}.{uuid.uuid4().hex}.tmp"
-        )
-        try:
-            report_tmp.write_text(
-                json.dumps(report, indent=2, allow_nan=False) + "\n", encoding="utf-8"
-            )
-            for tmp_path, final_path in staged_bundles:
-                final_path.parent.mkdir(parents=True, exist_ok=True)
-                os.replace(tmp_path, final_path)
-            os.replace(report_tmp, report_target)
-        except BaseException:
-            report_tmp.unlink(missing_ok=True)
-            for tmp_path, _ in staged_bundles:
-                tmp_path.unlink(missing_ok=True)
-            raise
-    else:
-        write_report(report, report_target)
+    return gate
+
+
+def _print_summary(report: dict, gate: dict) -> None:
     summary_domain = gate.get("domain") or report["metric_domain"]
     prefix = report["domains"].get(summary_domain) or {}
     mae = prefix.get("slices", {}).get("executed_prefix", {}).get("mae")
     gripper = (report.get("gripper") or {}).get("slices", {}).get("executed_prefix", {})
-    print(
-        json.dumps(
-            {
-                "status": report["status"],
-                "metric_domain": summary_domain,
-                "prefix_mae": mae,
-                "gripper_disagreement_rate": gripper.get("disagreement_rate"),
-                "gate": gate,
-            },
-            sort_keys=True,
-        )
-    )
+    payload = {
+        "status": report["status"],
+        "metric_domain": summary_domain,
+        "prefix_mae": mae,
+        "gripper_disagreement_rate": gripper.get("disagreement_rate"),
+        "gate": gate,
+    }
+    published = report.get("published_run")
+    if isinstance(published, Mapping) and published.get("run_id"):
+        payload["run_id"] = published["run_id"]
+    print(json.dumps(payload, sort_keys=True))
+
+
+def _write_text_fsync(path: Path, content: str) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open("w", encoding="utf-8") as handle:
+        handle.write(content)
+        handle.flush()
+        os.fsync(handle.fileno())
+
+
+def _publish_generation(
+    *,
+    report: dict,
+    args: argparse.Namespace,
+    labels: Sequence[str],
+    loaded_records: Sequence[Sequence[SampleRecord]],
+    run_id: str,
+) -> int:
+    """Write both bundles and the report into ``runs/<run_id>/``, then atomically swap one pointer."""
+    out = Path(args.out)
+    pointer_target = out / "report.json" if out.suffix != ".json" else out
+    out_dir = pointer_target.parent
+    gen_rel_dir = Path("runs") / run_id
+    gen_dir = out_dir / gen_rel_dir
+    pointer_tmp = out_dir / f".{pointer_target.name}.{run_id}.tmp"
+    try:
+        gen_dir.mkdir(parents=True, exist_ok=True)
+        bundle_paths: dict[str, Path] = {}
+        bundle_hashes: dict[str, str] = {}
+        env_files: dict[str, str] = {}
+        for role, label, records in zip(
+            ("baseline", "candidate"), labels, loaded_records
+        ):
+            bundle_path = gen_dir / f"{role}_{label}.npz"
+            save_bundle(bundle_path, records, run_id=run_id)
+            digest = sha256_file(bundle_path)
+            bundle_paths[role] = bundle_path
+            bundle_hashes[role] = digest
+            env_files[str(bundle_path)] = digest
+
+        env_info = environment_manifest()
+        env_info["files"] = env_files
+        report["environment"] = env_info
+        report["published_run"] = {
+            "schema": PUBLISHED_RUN_SCHEMA,
+            "run_id": run_id,
+            "generation_dir": gen_rel_dir.as_posix(),
+            "baseline": (gen_rel_dir / bundle_paths["baseline"].name).as_posix(),
+            "candidate": (gen_rel_dir / bundle_paths["candidate"].name).as_posix(),
+            "report": (gen_rel_dir / pointer_target.name).as_posix(),
+            "baseline_precision": labels[0],
+            "candidate_precision": labels[1],
+            "baseline_sha256": bundle_hashes["baseline"],
+            "candidate_sha256": bundle_hashes["candidate"],
+        }
+        gate = _apply_gates(report, args)
+        serialized = json.dumps(report, indent=2, allow_nan=False) + "\n"
+        _write_text_fsync(gen_dir / pointer_target.name, serialized)
+        _write_text_fsync(pointer_tmp, serialized)
+        # Single atomic commit point: readers resolving pointer_target see either
+        # the previous complete generation or this complete generation.
+        os.replace(pointer_tmp, pointer_target)
+    except BaseException:
+        pointer_tmp.unlink(missing_ok=True)
+        shutil.rmtree(gen_dir, ignore_errors=True)
+        raise
+    _print_summary(report, gate)
+    return EXIT_OK if gate["status"] == "passed" else EXIT_GATE
+
+
+def _finish(report: dict, args: argparse.Namespace) -> int:
+    gate = _apply_gates(report, args)
+    out = Path(args.out)
+    write_report(report, out / "report.json" if out.suffix != ".json" else out)
+    _print_summary(report, gate)
     return EXIT_OK if gate["status"] == "passed" else EXIT_GATE
 
 
@@ -186,10 +240,49 @@ def cmd_compare(args: argparse.Namespace) -> int:
     bad_mae = _validate_max_prefix_mae(args.max_prefix_mae, "compare")
     if bad_mae is not None:
         return bad_mae
+    run_source = getattr(args, "run", None)
+    if run_source is not None:
+        if args.baseline is not None or args.candidate is not None:
+            print(
+                "compare: --run cannot be combined with --baseline or --candidate",
+                file=sys.stderr,
+            )
+            return EXIT_CONTRACT
+    elif args.baseline is None or args.candidate is None:
+        print(
+            "compare: provide either --run <dir-or-report.json> or both "
+            "--baseline and --candidate",
+            file=sys.stderr,
+        )
+        return EXIT_CONTRACT
+
     try:
-        contract = _contract_from(args)
-        baseline = load_bundle(args.baseline)
-        candidate = load_bundle(args.candidate)
+        if run_source is not None:
+            published = resolve_published_run(run_source)
+            baseline_path: str | Path = published.baseline_path
+            candidate_path: str | Path = published.candidate_path
+            baseline_label = args.baseline_precision or published.baseline_precision
+            candidate_label = args.candidate_precision or published.candidate_precision
+        else:
+            published = None
+            baseline_path = args.baseline
+            candidate_path = args.candidate
+            baseline_label = args.baseline_precision or "bf16"
+            candidate_label = args.candidate_precision or "int8_dynamic"
+        contract = _contract_from(
+            args, baseline=baseline_label, candidate=candidate_label
+        )
+        baseline = load_bundle(baseline_path)
+        candidate = load_bundle(candidate_path)
+        if published is not None:
+            for side, records in (("baseline", baseline), ("candidate", candidate)):
+                for record in records:
+                    if record.hashes.get("run_id") != published.run_id:
+                        raise ContractError(
+                            f"published {side} sample {record.sample_id!r} run_id "
+                            f"{record.hashes.get('run_id')!r} disagrees with pointer "
+                            f"run_id {published.run_id!r}"
+                        )
         report = compare_outputs(baseline, candidate, contract)
     except (
         ContractError,
@@ -201,7 +294,15 @@ def cmd_compare(args: argparse.Namespace) -> int:
     ) as error:
         print(f"compare: {error}", file=sys.stderr)
         return EXIT_CONTRACT
-    report["environment"] = environment_manifest([args.baseline, args.candidate])
+    report["environment"] = environment_manifest([baseline_path, candidate_path])
+    if published is not None:
+        report["source_run"] = {
+            "run_id": published.run_id,
+            "pointer_path": str(published.pointer_path),
+            "baseline_path": str(published.baseline_path),
+            "candidate_path": str(published.candidate_path),
+            "report_path": str(published.report_path),
+        }
     return _finish(report, args)
 
 
@@ -618,8 +719,6 @@ def cmd_run(args: argparse.Namespace) -> int:
     tokenizer = assets["files"]["tokenizer"]["path"]
     norm_stats_arg = assets.get("norm_stats_path")
     checkpoint = assets["files"]["checkpoint"]["path"]
-    out = Path(args.out)
-    bundle_dir = out.parent if out.suffix == ".json" else out
     run_id = uuid.uuid4().hex
     loaded_records: list[list[SampleRecord]] = []
     resolved_assets: dict[str, dict] = {}
@@ -715,24 +814,15 @@ def cmd_run(args: argparse.Namespace) -> int:
         "environment": _runtime_manifest(args.device),
     }
 
-    staged_bundles: list[tuple[Path, Path]] = []
     try:
-        bundle_hashes: dict[str, str] = {}
-        for role, label, records in zip(
-            ("baseline", "candidate"), labels, loaded_records
-        ):
-            final_bundle = bundle_dir / f"{role}_{label}.npz"
-            staged_bundle = bundle_dir / f".{role}_{label}.{run_id}.tmp.npz"
-            save_bundle(staged_bundle, records, run_id=run_id)
-            staged_bundles.append((staged_bundle, final_bundle))
-            bundle_hashes[str(final_bundle)] = sha256_file(staged_bundle)
-        env_info = environment_manifest()
-        env_info["files"] = bundle_hashes
-        report["environment"] = env_info
-        return _finish(report, args, staged_bundles=staged_bundles)
-    except Exception as error:  # noqa: BLE001 - bundle/report staging failure
-        for tmp_path, _ in staged_bundles:
-            tmp_path.unlink(missing_ok=True)
+        return _publish_generation(
+            report=report,
+            args=args,
+            labels=labels,
+            loaded_records=loaded_records,
+            run_id=run_id,
+        )
+    except Exception as error:  # noqa: BLE001 - bundle/report publication failure
         print(f"run: failed to publish paired outputs: {error}", file=sys.stderr)
         return EXIT_INFER
 
@@ -800,22 +890,31 @@ def build_parser() -> argparse.ArgumentParser:
             help="action domain evaluated by --max-prefix-mae (default: report metric_domain)",
         )
 
-    compare = sub.add_parser("compare", help="compare two exported .npz bundles")
+    compare = sub.add_parser("compare", help="compare two exported .npz bundles or a published run")
     compare.add_argument(
-        "--baseline", required=True, help="path to baseline .npz action bundle"
+        "--run",
+        default=None,
+        help="path to a published run directory or report.json pointer from `run` (resolved once)",
     )
     compare.add_argument(
-        "--candidate", required=True, help="path to candidate .npz action bundle"
+        "--baseline",
+        default=None,
+        help="path to baseline .npz action bundle (required unless --run is passed)",
+    )
+    compare.add_argument(
+        "--candidate",
+        default=None,
+        help="path to candidate .npz action bundle (required unless --run is passed)",
     )
     compare.add_argument(
         "--baseline-precision",
-        default="bf16",
-        help="precision label recorded in baseline bundle (default: bf16)",
+        default=None,
+        help="precision label recorded in baseline bundle (default: pointer value for --run, else bf16)",
     )
     compare.add_argument(
         "--candidate-precision",
-        default="int8_dynamic",
-        help="precision label recorded in candidate bundle (default: int8_dynamic)",
+        default=None,
+        help="precision label recorded in candidate bundle (default: pointer value for --run, else int8_dynamic)",
     )
     common(
         compare,

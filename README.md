@@ -613,13 +613,21 @@ python scripts/compare_pi05_precision.py run \
   --precisions bf16,int8_dynamic --max-prefix-mae 0.05 --out runs/paired
 ```
 
-3. Compare two already-exported `.npz` bundles offline on CPU without a GPU or
-   `apxinf`:
+3. Compare a published paired run (resolving the atomic run pointer once) or
+   any two exported `.npz` bundles offline on CPU without a GPU or `apxinf`:
 
 ```bash
 python scripts/compare_pi05_precision.py compare \
-  --baseline runs/paired/baseline_bf16.npz \
-  --candidate runs/paired/candidate_int8_dynamic.npz \
+  --run runs/paired \
+  --max-prefix-mae 0.05 --out runs/offline_cmp
+```
+
+Or pass explicit `--baseline` / `--candidate` `.npz` bundle paths directly:
+
+```bash
+python scripts/compare_pi05_precision.py compare \
+  --baseline runs/paired/runs/<run_id>/baseline_bf16.npz \
+  --candidate runs/paired/runs/<run_id>/candidate_int8_dynamic.npz \
   --max-prefix-mae 0.05 --out runs/offline_cmp
 ```
 
@@ -634,17 +642,21 @@ Prerequisites and notes:
   `<path-to-model>/calibration.json` (Thor/SM110+ only). Resolved `calibration`
   and `tactics` assets (with SHA-256 digests) are recorded under
   `pairing.resolved_assets` in `report.json`.
-- **Sample IDs, executed prefix & atomic bundle pairing**: discover captured IDs
-  from `runs/obs_50/manifest.jsonl`, which records each chunk's `replan_steps`
-  and actual `executed_steps` (including early termination). Both `run` and
-  `compare` fail closed if a sample's recorded `executed_steps` exceeds
-  `--executed-prefix`, and `report.json` lists shortened chunks where
-  `executed_steps < executed_prefix`. For existing captures without
-  `executed_steps`, pass `--executed-prefix` matching `--replan-steps`
-  explicitly and account for shortened chunks. `run --out runs/paired` stages
-  and publishes `baseline_<label>.npz`, `candidate_<label>.npz`, and
-  `report.json` together with a shared `run_id` only after both precisions
-  finish; offline `compare` refuses bundles whose `run_id` values disagree.
+- **Sample IDs, executed prefix & atomic bundle publication**: discover captured
+  IDs from `runs/obs_50/manifest.jsonl`, which records each chunk's
+  `replan_steps` and actual `executed_steps` (including early termination). Both
+  `run` and `compare` fail closed if a sample's recorded `executed_steps`
+  exceeds `--executed-prefix`, and accumulate prefix errors and gripper sign
+  counts strictly over each sample's executed rows `[0, executed_steps)` (so
+  unexecuted steps in shortened chunks neither dilute MAE nor trigger false
+  failures). For existing captures without `executed_steps`, pass
+  `--executed-prefix` matching `--replan-steps` explicitly and account for
+  shortened chunks. `run --out runs/paired` writes `baseline_<label>.npz`,
+  `candidate_<label>.npz`, and `report.json` into an immutable generation
+  directory `runs/paired/runs/<run_id>/` and then atomically switches the single
+  pointer file `runs/paired/report.json` via `os.replace`; `compare --run`
+  resolves that pointer once per comparison and verifies both bundle digests and
+  `run_id`.
 - **Matching horizon & precision labels**: `--horizon` defaults to `50` and must
   match the captured noise bank (for example pass `--horizon 10` if you captured
   with `--action-horizon 10`). For offline `compare`, pass `--baseline-precision`

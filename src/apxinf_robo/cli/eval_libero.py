@@ -199,6 +199,9 @@ class ObservationRecorder:
         sample_id: str,
         prev: dict,
         *,
+        images,
+        state,
+        prompt,
         suite: str,
         task_id: int,
         trial_id: int,
@@ -218,6 +221,23 @@ class ObservationRecorder:
                 f"cannot reuse sample_id {sample_id!r}: stored observation sha256 "
                 f"{actual_obs_sha} disagrees with manifest {recorded_obs_sha!r}"
             )
+        live_obs = _observation(images[0], images[1], state, prompt)
+        with np.load(stored_path, allow_pickle=False) as stored:
+            for field, live_value in live_obs.items():
+                if field not in stored.files:
+                    raise ValueError(
+                        f"cannot reuse sample_id {sample_id!r}: stored observation "
+                        f"{stored_path} is missing field {field!r}"
+                    )
+                stored_arr = np.asarray(stored[field])
+                live_arr = np.asarray(live_value)
+                if stored_arr.shape != live_arr.shape or not np.array_equal(
+                    stored_arr, live_arr
+                ):
+                    raise ValueError(
+                        f"cannot reuse sample_id {sample_id!r}: live observation field "
+                        f"{field!r} differs from recorded frame {stored_path}"
+                    )
         recorded_replan_steps = prev.get("replan_steps")
         if (
             replan_steps is not None
@@ -296,6 +316,9 @@ class ObservationRecorder:
             noise = self._validate_reuse(
                 sample_id,
                 prev,
+                images=images,
+                state=state,
+                prompt=prompt,
                 suite=suite,
                 task_id=task_id,
                 trial_id=trial_id,
@@ -644,6 +667,12 @@ def completed_runs(
     return result
 
 
+def _fsync_file(path: pathlib.Path) -> None:
+    with path.open("rb+") as handle:
+        handle.flush()
+        os.fsync(handle.fileno())
+
+
 def append_record(path: pathlib.Path, record: dict) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     with path.open("a", encoding="utf-8") as stream:
@@ -705,8 +734,15 @@ def write_summary(
     }
     path.parent.mkdir(parents=True, exist_ok=True)
     temporary = path.with_suffix(path.suffix + ".tmp")
-    temporary.write_text(json.dumps(document, indent=2, sort_keys=True) + "\n")
-    os.replace(temporary, path)
+    try:
+        with temporary.open("w", encoding="utf-8") as handle:
+            handle.write(json.dumps(document, indent=2, sort_keys=True) + "\n")
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(temporary, path)
+    except BaseException:
+        temporary.unlink(missing_ok=True)
+        raise
 
 
 def _aggregate_timing(rows: list[dict]) -> dict:
@@ -1698,7 +1734,16 @@ def main(argv=None) -> None:
                 env = make_env(task, args.seed)
                 try:
                     for trial_id in pending:
+                        episode_key: LedgerKey = (name, task_id, trial_id)
+                        completed_record: dict | None = None
                         for attempt in range(1, args.max_attempts + 1):
+                            if attempt > 1:
+                                persisted = completed_runs(
+                                    args.results_jsonl, args.precision, identity
+                                )
+                                if episode_key in persisted:
+                                    completed_record = persisted[episode_key]
+                                    break
                             try:
                                 if recorder is not None:
                                     recorder.start_episode(name, task_id, trial_id)
@@ -1731,24 +1776,6 @@ def main(argv=None) -> None:
                                 record["identity"] = identity
                                 if recorder is not None:
                                     recorder.flush_noise_bank()
-                                append_record(args.results_jsonl, record)
-                                ledger[(name, task_id, trial_id)] = record
-                                write_summary(
-                                    args.summary_json,
-                                    ledger,
-                                    expected_keys,
-                                    args.precision,
-                                    transport,
-                                    identity,
-                                )
-                                print(
-                                    f"{name} task={task_id} trial={trial_id} "
-                                    f"success={record['success']} steps={record['action_steps']} "
-                                    f"replans={record['replans']} "
-                                    f"completed={len(ledger)}/{len(expected_keys)}",
-                                    flush=True,
-                                )
-                                break
                             except Exception as error:
                                 failure = {
                                     "status": "technical_error",
@@ -1772,6 +1799,72 @@ def main(argv=None) -> None:
                                 )
                                 if attempt == args.max_attempts:
                                     raise
+                                continue
+
+                            # Persist completion record; on uncertain failure (e.g.
+                            # fsync error after the line was written), reconcile
+                            # against the ledger so we never append a duplicate.
+                            try:
+                                append_record(args.results_jsonl, record)
+                                completed_record = record
+                                break
+                            except Exception as error:
+                                persisted = completed_runs(
+                                    args.results_jsonl, args.precision, identity
+                                )
+                                if episode_key in persisted:
+                                    _fsync_file(args.results_jsonl)
+                                    completed_record = persisted[episode_key]
+                                    break
+                                failure = {
+                                    "status": "technical_error",
+                                    "suite": name,
+                                    "task_id": task_id,
+                                    "trial_id": trial_id,
+                                    "attempt": attempt,
+                                    "precision": args.precision,
+                                    "identity": identity,
+                                    "transport": transport,
+                                    "error": repr(error),
+                                    "traceback": traceback.format_exc(),
+                                    "time_unix_seconds": time.time(),
+                                }
+                                append_record(args.results_jsonl, failure)
+                                print(
+                                    f"{name} task={task_id} trial={trial_id} attempt={attempt} "
+                                    f"ERROR: {error}",
+                                    file=sys.stderr,
+                                    flush=True,
+                                )
+                                if attempt == args.max_attempts:
+                                    raise
+
+                        if completed_record is None:
+                            raise RuntimeError(
+                                f"episode {episode_key} finished without a completed ledger entry"
+                            )
+                        # Regenerate summary outside the episode retry block from the
+                        # persisted ledger so a summary I/O failure can never retry
+                        # the episode or duplicate its completion row.
+                        ledger = completed_runs(
+                            args.results_jsonl, args.precision, identity
+                        )
+                        write_summary(
+                            args.summary_json,
+                            ledger,
+                            expected_keys,
+                            args.precision,
+                            transport,
+                            identity,
+                        )
+                        print(
+                            f"{name} task={task_id} trial={trial_id} "
+                            f"success={completed_record['success']} "
+                            f"steps={completed_record['action_steps']} "
+                            f"replans={completed_record['replans']} "
+                            f"completed={len(ledger)}/{len(expected_keys)}",
+                            flush=True,
+                        )
                 finally:
                     env.close()
     finally:

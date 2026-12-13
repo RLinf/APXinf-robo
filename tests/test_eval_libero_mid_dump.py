@@ -490,6 +490,33 @@ def test_reusing_sample_id_with_different_seed_or_tampered_frame_raises(
     with pytest.raises(ValueError, match="stored observation sha256"):
         _episode(tmp_path, third, max_steps=1)
 
+    # Reusing a sample ID with a changed live observation (even without a noise bank) fails loudly.
+    obs_only_dir = tmp_path / "obs_only"
+    obs_first = eval_libero.ObservationRecorder(
+        obs_only_dir, skip=0, every=1, max_total=5, seed=7
+    )
+    _episode(tmp_path, obs_first, max_steps=1)
+    obs_first.close()
+    obs_second = eval_libero.ObservationRecorder(
+        obs_only_dir, skip=0, every=1, max_total=5, seed=7
+    )
+    with pytest.raises(ValueError, match="live observation field"):
+        obs_second.record(
+            images=(
+                np.full((6, 8, 3), 99, dtype=np.uint8),
+                np.zeros((6, 8, 3), dtype=np.uint8),
+            ),
+            state=np.zeros(7, dtype=np.float32),
+            prompt="pick up the bowl",
+            suite="libero_10",
+            task_id=0,
+            trial_id=0,
+            replan=0,
+            action_step=0,
+            replan_steps=1,
+            executed_steps=1,
+        )
+
 
 def _install_fake_libero(monkeypatch, *, frames: int):
     import sys
@@ -642,3 +669,174 @@ def test_groot_rejects_observation_only_dump_before_rollout(
             ]
         )
     assert env_created == []
+
+
+def test_summary_write_failure_after_completion_does_not_duplicate_and_rebuilds_on_restart(
+    tmp_path: pathlib.Path, monkeypatch
+) -> None:
+    _install_fake_libero(monkeypatch, frames=eval_libero.WAIT_STEPS + 4)
+    infer_calls = {"count": 0}
+
+    class CountingBackend(StubBackend):
+        metadata: ClassVar[dict] = {
+            "action_horizon": 2,
+            "action_dim": 7,
+            "model_action_dim": 32,
+        }
+
+        def infer(self, base, wrist, state, prompt, noise=None):
+            infer_calls["count"] += 1
+            return super().infer(base, wrist, state, prompt, noise=noise)
+
+        def close(self) -> None:
+            pass
+
+    monkeypatch.setattr(eval_libero, "build_backend", lambda args: CountingBackend())
+    real_write_summary = eval_libero.write_summary
+    summary_calls = {"count": 0}
+
+    def fail_post_episode_summary(path, ledger, *args, **kwargs):
+        summary_calls["count"] += 1
+        # Call 1 is the initial empty summary before rollout; fail Call 2 after completion.
+        if summary_calls["count"] == 2:
+            raise OSError("injected summary disk failure")
+        return real_write_summary(path, ledger, *args, **kwargs)
+
+    monkeypatch.setattr(eval_libero, "write_summary", fail_post_episode_summary)
+
+    results_jsonl = tmp_path / "results.jsonl"
+    summary_json = tmp_path / "summary.json"
+    argv = [
+        "--backend",
+        "in-process",
+        "--model-dir",
+        str(tmp_path),
+        "--precision",
+        "bf16",
+        "--suite",
+        "libero_10",
+        "--tasks",
+        "0",
+        "--trials-per-task",
+        "1",
+        "--replan-steps",
+        "1",
+        "--max-steps",
+        "2",
+        "--max-attempts",
+        "2",
+        "--results-jsonl",
+        str(results_jsonl),
+        "--summary-json",
+        str(summary_json),
+    ]
+
+    with pytest.raises(OSError, match="injected summary disk failure"):
+        eval_libero.main(argv)
+
+    rows = [json.loads(line) for line in results_jsonl.read_text(encoding="utf-8").splitlines()]
+    assert [row["status"] for row in rows] == ["completed"]
+    calls_after_first_run = infer_calls["count"]
+    assert calls_after_first_run > 0
+
+    # Restart with summary writes restored: must skip episode, keep 1 completion, and rebuild summary.
+    monkeypatch.setattr(eval_libero, "write_summary", real_write_summary)
+    eval_libero.main(argv)
+    rows_after = [
+        json.loads(line) for line in results_jsonl.read_text(encoding="utf-8").splitlines()
+    ]
+    assert [row["status"] for row in rows_after] == ["completed"]
+    assert infer_calls["count"] == calls_after_first_run
+    rebuilt = json.loads(summary_json.read_text(encoding="utf-8"))
+    assert rebuilt["completed_runs"] == 1
+    assert rebuilt["missing_runs"] == []
+
+
+@pytest.mark.parametrize("persistent_sync_error", [False, True])
+def test_ledger_fsync_failure_reconciles_completion_without_duplicating(
+    tmp_path: pathlib.Path, monkeypatch, persistent_sync_error: bool
+) -> None:
+    import os as os_mod
+
+    _install_fake_libero(monkeypatch, frames=eval_libero.WAIT_STEPS + 4)
+    infer_calls = {"count": 0}
+
+    class CountingBackend(StubBackend):
+        metadata: ClassVar[dict] = {
+            "action_horizon": 2,
+            "action_dim": 7,
+            "model_action_dim": 32,
+        }
+
+        def infer(self, base, wrist, state, prompt, noise=None):
+            infer_calls["count"] += 1
+            return super().infer(base, wrist, state, prompt, noise=noise)
+
+        def close(self) -> None:
+            pass
+
+    monkeypatch.setattr(eval_libero, "build_backend", lambda args: CountingBackend())
+    results_jsonl = tmp_path / "results.jsonl"
+    summary_json = tmp_path / "summary.json"
+    argv = [
+        "--backend",
+        "in-process",
+        "--model-dir",
+        str(tmp_path),
+        "--precision",
+        "bf16",
+        "--suite",
+        "libero_10",
+        "--tasks",
+        "0",
+        "--trials-per-task",
+        "1",
+        "--replan-steps",
+        "1",
+        "--max-steps",
+        "2",
+        "--max-attempts",
+        "2",
+        "--results-jsonl",
+        str(results_jsonl),
+        "--summary-json",
+        str(summary_json),
+    ]
+
+    real_fsync = os_mod.fsync
+    fsync_state = {"failed_once": False}
+
+    def flaky_fsync(fd: int) -> None:
+        # Trigger only once results.jsonl exists (after completion line is written).
+        if (
+            results_jsonl.exists()
+            and results_jsonl.stat().st_size > 0
+            and (persistent_sync_error or not fsync_state["failed_once"])
+        ):
+            fsync_state["failed_once"] = True
+            raise OSError("injected ledger fsync error")
+        return real_fsync(fd)
+
+    monkeypatch.setattr(eval_libero.os, "fsync", flaky_fsync)
+
+    if persistent_sync_error:
+        with pytest.raises(OSError, match="injected ledger fsync error"):
+            eval_libero.main(argv)
+    else:
+        eval_libero.main(argv)
+
+    rows = [json.loads(line) for line in results_jsonl.read_text(encoding="utf-8").splitlines()]
+    assert [row["status"] for row in rows] == ["completed"]
+    calls_after_first_run = infer_calls["count"]
+
+    # Restart with fsync restored: exactly one completion and summary rebuilt cleanly.
+    monkeypatch.setattr(eval_libero.os, "fsync", real_fsync)
+    eval_libero.main(argv)
+    rows_after = [
+        json.loads(line) for line in results_jsonl.read_text(encoding="utf-8").splitlines()
+    ]
+    assert [row["status"] for row in rows_after] == ["completed"]
+    assert infer_calls["count"] == calls_after_first_run
+    rebuilt = json.loads(summary_json.read_text(encoding="utf-8"))
+    assert rebuilt["completed_runs"] == 1
+    assert rebuilt["missing_runs"] == []

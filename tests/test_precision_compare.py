@@ -543,14 +543,17 @@ def test_finite_float64_overflow_fails_closed(tmp_path: Path) -> None:
     )
     assert exit_code == 3
 
-    # Large finite differences (1e200) must not overflow RMSE squaring.
-    big_base = np.zeros((4, 7), dtype=np.float64)
-    big_cand = np.full((4, 7), 1e200, dtype=np.float64)
-    big_report = pair(big_base, big_cand)
-    assert big_report["status"] == "ok"
-    assert big_report["domains"]["policy_actions"]["slices"]["executed_prefix"]["rmse"] == pytest.approx(
-        1e200
-    )
+    # Large finite differences (1e200 and 1e308) must not overflow RMSE or aggregate mean/sum.
+    for scale in (1e200, 1e308):
+        big_base = np.zeros((4, 7), dtype=np.float64)
+        big_cand = np.full((4, 7), scale, dtype=np.float64)
+        big_report = pair(big_base, big_cand)
+        assert big_report["status"] == "ok"
+        big_prefix = big_report["domains"]["policy_actions"]["slices"]["executed_prefix"]
+        assert big_prefix["mae"] == pytest.approx(scale)
+        assert big_prefix["rmse"] == pytest.approx(scale)
+        assert big_prefix["bias"] == pytest.approx(scale)
+        assert big_prefix["per_dim_mae"] == [pytest.approx(scale)] * 7
 
 
 def test_custom_gripper_dim_aligns_group_and_sign_diagnostics() -> None:
@@ -761,3 +764,111 @@ def test_cli_summary_reports_selected_gate_domain(tmp_path: Path, capsys) -> Non
     assert summary["prefix_mae"] == pytest.approx(1.0)
     assert summary["gate"]["status"] == "failed"
     assert summary["gate"]["domain"] == "normalized_model"
+
+
+def test_prefix_gate_counts_only_per_sample_executed_steps() -> None:
+    prefix5 = ComparisonContract(
+        horizon=10,
+        executed_prefix=5,
+        full_action_dim=10,
+        valid_action_dim=7,
+        gripper_dim=6,
+    )
+
+    # Pattern 1: executed_steps=2 with diff=1 on steps 1-2 and diff=0 on steps 3-5.
+    # True executed MAE is 1.0 (not diluted to 0.4), so max_prefix_mae=0.5 must fail,
+    # and the two-step sample contributes exactly 2 gripper pairs.
+    base_a = np.full((10, 7), -0.5, dtype=np.float32)
+    cand_a = base_a.copy()
+    cand_a[0:2, :] += 1.0  # steps 1-2 differ by 1.0 and flip gripper sign (-0.5 -> +0.5)
+    report_a = compare_outputs(
+        [SampleRecord("s_short", "bf16", {"policy_actions": base_a}, executed_steps=2)],
+        [
+            SampleRecord(
+                "s_short", "int8_dynamic", {"policy_actions": cand_a}, executed_steps=2
+            )
+        ],
+        prefix5,
+    )
+    prefix_a = report_a["domains"]["policy_actions"]["slices"]["executed_prefix"]
+    assert prefix_a["rows"] == [0, 2]
+    assert prefix_a["n"] == 2 * 7
+    assert prefix_a["mae"] == pytest.approx(1.0)
+    assert evaluate_gates(report_a, max_prefix_mae=0.5)["status"] == "failed"
+    grip_a = report_a["gripper"]["slices"]["executed_prefix"]
+    assert grip_a["pairs"] == 2
+    assert grip_a["disagreements"] == 2
+    assert grip_a["disagreement_rate"] == pytest.approx(1.0)
+
+    # Pattern 2: executed_steps=2 with diff confined to unexecuted steps 3-5 (rows 2..4).
+    # Executed prefix MAE must be 0.0 and gripper flip on rows 2..4 must not fail the gate.
+    cand_unexec = base_a.copy()
+    cand_unexec[2:5, :] += 1.0
+    report_unexec = compare_outputs(
+        [SampleRecord("s_unexec", "bf16", {"policy_actions": base_a}, executed_steps=2)],
+        [
+            SampleRecord(
+                "s_unexec",
+                "int8_dynamic",
+                {"policy_actions": cand_unexec},
+                executed_steps=2,
+            )
+        ],
+        prefix5,
+    )
+    prefix_u = report_unexec["domains"]["policy_actions"]["slices"]["executed_prefix"]
+    suffix_u = report_unexec["domains"]["policy_actions"]["slices"]["unused_suffix"]
+    assert prefix_u["n"] == 2 * 7
+    assert prefix_u["mae"] == 0.0
+    assert suffix_u["rows"] == [2, 10]
+    assert suffix_u["mae"] == pytest.approx(3.0 / 8.0)
+    assert report_unexec["gripper"]["slices"]["executed_prefix"]["pairs"] == 2
+    assert report_unexec["gripper"]["slices"]["executed_prefix"]["disagreements"] == 0
+    assert report_unexec["gripper"]["slices"]["unused_suffix"]["disagreements"] == 3
+    assert (
+        evaluate_gates(
+            report_unexec, max_prefix_mae=0.0, fail_on_gripper_flip=True
+        )["status"]
+        == "passed"
+    )
+
+    # Mixed batch: sample 0 has executed_steps=2 (diff=1 on rows 0..1, diff=5 on rows 2..4,
+    # 1 gripper flip on row 0), sample 1 has executed_steps=5 (zero diff, 0 gripper flips).
+    base_b = np.full((10, 7), -0.5, dtype=np.float32)
+    cand_b = base_b.copy()
+    cand_a_mixed = base_a.copy()
+    cand_a_mixed[0:2, :6] += 1.0
+    cand_a_mixed[0, 6] = 0.5  # diff 1.0 + sign flip
+    cand_a_mixed[1, 6] = -1.5  # diff 1.0, same negative sign
+    cand_a_mixed[2:5, :] += 5.0  # unexecuted steps must be excluded from prefix
+    batch = compare_outputs(
+        [
+            SampleRecord("short", "bf16", {"policy_actions": base_a}, executed_steps=2),
+            SampleRecord("full", "bf16", {"policy_actions": base_b}, executed_steps=5),
+        ],
+        [
+            SampleRecord(
+                "short",
+                "int8_dynamic",
+                {"policy_actions": cand_a_mixed},
+                executed_steps=2,
+            ),
+            SampleRecord(
+                "full", "int8_dynamic", {"policy_actions": cand_b}, executed_steps=5
+            ),
+        ],
+        prefix5,
+    )
+    batch_prefix = batch["domains"]["policy_actions"]["slices"]["executed_prefix"]
+    assert batch_prefix["n"] == (2 + 5) * 7
+    assert batch_prefix["per_sample_rows"] == [[0, 2], [0, 5]]
+    assert batch_prefix["mae"] == pytest.approx(2.0 / 7.0)
+    assert batch["gripper"]["slices"]["executed_prefix"]["pairs"] == 7
+    assert batch["gripper"]["slices"]["executed_prefix"]["disagreements"] == 1
+    assert batch["gripper"]["slices"]["executed_prefix"]["disagreement_rate"] == pytest.approx(
+        1.0 / 7.0
+    )
+    assert batch["samples"][0]["executed_steps"] == 2
+    assert batch["samples"][0]["gripper"]["slices"]["executed_prefix"]["pairs"] == 2
+    assert batch["samples"][1]["executed_steps"] == 5
+    assert batch["samples"][1]["gripper"]["slices"]["executed_prefix"]["pairs"] == 5

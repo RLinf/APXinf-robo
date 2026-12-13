@@ -37,6 +37,7 @@ from typing import Any
 import numpy as np
 
 SCHEMA_VERSION = "pi05_cross_precision_v1"
+PUBLISHED_RUN_SCHEMA = "pi05_published_run_v1"
 
 #: Action domains, outer axis of every report.
 DOMAINS: tuple[str, ...] = ("normalized_model", "policy_actions", "env_step_actions")
@@ -64,6 +65,128 @@ def engine_precision(label: str) -> str:
             f"unsupported precision label {label!r}; expected one of "
             f"{sorted(PRECISION_ALIASES)}"
         ) from exc
+
+
+@dataclass(frozen=True)
+class PublishedRun:
+    """One atomically published paired run resolved from a single pointer read."""
+
+    run_id: str
+    pointer_path: Path
+    generation_dir: Path
+    baseline_path: Path
+    candidate_path: Path
+    report_path: Path
+    baseline_precision: str
+    candidate_precision: str
+    report: Mapping[str, Any]
+
+
+def resolve_published_run(path: str | Path) -> PublishedRun:
+    """Resolve one complete published run from a single pointer read.
+
+    ``path`` may be either an output directory (containing ``report.json``) or
+    an explicit pointer JSON file produced by ``compare_pi05_precision.py run``.
+    Validates that the archived report and both bundles exist, match their
+    recorded SHA-256 digests, and belong to the same ``run_id``.
+    """
+    target = Path(path)
+    pointer = target / "report.json" if target.is_dir() else target
+    if not pointer.is_file():
+        raise ContractError(f"published run pointer not found: {pointer}")
+    try:
+        raw_bytes = pointer.read_bytes()
+        document = json.loads(raw_bytes.decode("utf-8"))
+    except (OSError, UnicodeDecodeError, ValueError) as exc:
+        raise ContractError(
+            f"cannot read published run pointer {pointer}: {exc}"
+        ) from exc
+    if not isinstance(document, dict):
+        raise ContractError(f"published run pointer {pointer} must be a JSON object")
+    published = document.get("published_run")
+    if not isinstance(published, Mapping):
+        raise ContractError(
+            f"published run pointer {pointer} is missing 'published_run' metadata"
+        )
+    if published.get("schema") != PUBLISHED_RUN_SCHEMA:
+        raise ContractError(
+            f"published run pointer {pointer} has schema {published.get('schema')!r}, "
+            f"expected {PUBLISHED_RUN_SCHEMA!r}"
+        )
+    run_id = published.get("run_id")
+    if not isinstance(run_id, str) or not run_id:
+        raise ContractError(f"published run pointer {pointer} has invalid run_id {run_id!r}")
+
+    base_dir = pointer.parent.resolve()
+
+    def _resolve_rel(field: str) -> Path:
+        raw = published.get(field)
+        if not isinstance(raw, str) or not raw:
+            raise ContractError(
+                f"published run pointer {pointer} is missing {field!r}"
+            )
+        rel = Path(raw)
+        resolved = (rel if rel.is_absolute() else (base_dir / rel)).resolve()
+        if not resolved.is_relative_to(base_dir):
+            raise ContractError(
+                f"published run {field!r} path {raw!r} escapes {base_dir}"
+            )
+        return resolved
+
+    generation_dir = _resolve_rel("generation_dir")
+    baseline_path = _resolve_rel("baseline")
+    candidate_path = _resolve_rel("candidate")
+    report_path = _resolve_rel("report")
+
+    for label, artifact, sha_field in (
+        ("baseline bundle", baseline_path, "baseline_sha256"),
+        ("candidate bundle", candidate_path, "candidate_sha256"),
+    ):
+        if not artifact.is_file():
+            raise ContractError(f"published {label} not found: {artifact}")
+        expected_sha = published.get(sha_field)
+        if not isinstance(expected_sha, str) or not expected_sha:
+            raise ContractError(
+                f"published run pointer {pointer} is missing {sha_field!r}"
+            )
+        actual_sha = sha256_file(artifact)
+        if actual_sha != expected_sha:
+            raise ContractError(
+                f"published {label} {artifact} sha256 {actual_sha} disagrees with "
+                f"pointer {expected_sha}"
+            )
+
+    if not report_path.is_file():
+        raise ContractError(f"published archived report not found: {report_path}")
+    if report_path.read_bytes() != raw_bytes:
+        raise ContractError(
+            f"published pointer {pointer} disagrees with archived report {report_path}"
+        )
+
+    baseline_precision = published.get("baseline_precision")
+    candidate_precision = published.get("candidate_precision")
+    if not isinstance(baseline_precision, str) or not baseline_precision:
+        raise ContractError(
+            f"published run pointer {pointer} has invalid baseline_precision "
+            f"{baseline_precision!r}"
+        )
+    if not isinstance(candidate_precision, str) or not candidate_precision:
+        raise ContractError(
+            f"published run pointer {pointer} has invalid candidate_precision "
+            f"{candidate_precision!r}"
+        )
+
+    return PublishedRun(
+        run_id=run_id,
+        pointer_path=pointer.resolve(),
+        generation_dir=generation_dir,
+        baseline_path=baseline_path,
+        candidate_path=candidate_path,
+        report_path=report_path,
+        baseline_precision=baseline_precision,
+        candidate_precision=candidate_precision,
+        report=document,
+    )
 
 
 @dataclass(frozen=True)
@@ -474,7 +597,16 @@ def checkpoint_manifest(
         except CheckpointError as exc:
             raise ContractError(str(exc)) from exc
 
-    config_path = root / "config.json"
+    weights = (
+        Path(checkpoint)
+        if checkpoint is not None
+        else ((layout.weights if layout is not None else None) or root / "model.safetensors")
+    )
+    config_path = (
+        weights.parent / "config.json"
+        if checkpoint is not None and (weights.parent / "config.json").is_file()
+        else root / "config.json"
+    )
     if layout is not None and layout.format == OPENPI_PYTORCH:
         actual_horizon = _optional_int(
             layout.arch, ("action_horizon",), 50, "action_horizon"
@@ -583,11 +715,6 @@ def checkpoint_manifest(
             f"normalization source {normalization_source} is not a file"
         )
 
-    weights = (
-        Path(checkpoint)
-        if checkpoint is not None
-        else ((layout.weights if layout is not None else None) or root / "model.safetensors")
-    )
     if not weights.is_file():
         raise ContractError(f"checkpoint weights not found: {weights}")
 
@@ -946,13 +1073,16 @@ def _stats(diff: np.ndarray) -> dict[str, Any]:
     values = diff[finite]
     magnitude = np.abs(values)
     max_abs = float(magnitude.max())
-    mae = float(magnitude.mean())
-    bias = float(values.mean())
     if max_abs == 0.0:
+        mae = 0.0
         rmse = 0.0
+        bias = 0.0
     else:
-        scaled = magnitude / max_abs
-        rmse = float(max_abs * np.sqrt(np.mean(scaled * scaled)))
+        scaled_abs = magnitude / max_abs
+        scaled_signed = values / max_abs
+        mae = float(max_abs * float(np.mean(scaled_abs)))
+        rmse = float(max_abs * float(np.sqrt(np.mean(scaled_abs * scaled_abs))))
+        bias = float(max_abs * float(np.mean(scaled_signed)))
     if not all(math.isfinite(metric) for metric in (mae, rmse, max_abs, bias)):
         return {
             "n": good,
@@ -975,11 +1105,17 @@ def _stats(diff: np.ndarray) -> dict[str, Any]:
 def _per_dim_mae(window: np.ndarray) -> list[float | None]:
     mae: list[float | None] = []
     for index in range(window.shape[-1]):
-        column = window[:, :, index]
+        column = window[..., index]
         if column.size == 0 or not np.isfinite(column).all():
             mae.append(None)
             continue
-        value = float(np.abs(column).mean())
+        abs_col = np.abs(column)
+        col_max = float(abs_col.max())
+        value = (
+            0.0
+            if col_max == 0.0
+            else float(col_max * float(np.mean(abs_col / col_max)))
+        )
         mae.append(value if math.isfinite(value) else None)
     return mae
 
@@ -1001,7 +1137,7 @@ def _control_groups(
     if contract.valid_action_dim == 7 and contract.gripper_dim == 6 and width == 7:
         groups = {}
         for name, low, high in CONTROL_GROUPS:
-            stats = _stats(window[:, :, low:high])
+            stats = _stats(window[..., low:high])
             groups[name] = {
                 "dims": [low, high],
                 **{
@@ -1015,7 +1151,7 @@ def _control_groups(
     gripper_idx = contract.gripper_dim
     non_gripper = [idx for idx in range(width) if idx != gripper_idx]
     if non_gripper:
-        non_gripper_stats = _stats(window[:, :, non_gripper])
+        non_gripper_stats = _stats(window[..., non_gripper])
         groups["non_gripper_command"] = {
             "indices": non_gripper,
             **{
@@ -1023,7 +1159,7 @@ def _control_groups(
                 for key in ("n", "non_finite", "mae", "rmse", "max_abs")
             },
         }
-    gripper_stats = _stats(window[:, :, gripper_idx : gripper_idx + 1])
+    gripper_stats = _stats(window[..., gripper_idx : gripper_idx + 1])
     groups["gripper_command"] = {
         "dims": [gripper_idx, gripper_idx + 1],
         **{
@@ -1034,21 +1170,64 @@ def _control_groups(
     return groups
 
 
+def _effective_executed_steps(
+    record: SampleRecord, contract: ComparisonContract
+) -> int:
+    return (
+        contract.executed_prefix
+        if record.executed_steps is None
+        else int(record.executed_steps)
+    )
+
+
+def _slice_bounds_for_lengths(
+    lengths: Sequence[int], horizon: int
+) -> dict[str, list[tuple[int, int]]]:
+    return {
+        "executed_prefix": [(0, length) for length in lengths],
+        "unused_suffix": [(length, horizon) for length in lengths],
+        "full_horizon": [(0, horizon) for _ in lengths],
+    }
+
+
 def _domain_block(
-    base: np.ndarray, cand: np.ndarray, contract: ComparisonContract
+    base: np.ndarray,
+    cand: np.ndarray,
+    contract: ComparisonContract,
+    *,
+    executed_lengths: Sequence[int] | None = None,
 ) -> dict[str, Any]:
     valid = min(contract.valid_action_dim, base.shape[-1])
     with np.errstate(over="ignore", invalid="ignore"):
         diff = cand.astype(np.float64) - base.astype(np.float64)
+    lengths = (
+        [contract.executed_prefix] * diff.shape[0]
+        if executed_lengths is None
+        else [int(length) for length in executed_lengths]
+    )
+    uniform_lengths = len(set(lengths)) == 1
     slices = {}
-    for name, (low, high) in contract.slices().items():
-        window = diff[:, low:high, :valid]
-        slices[name] = {
-            "rows": [low, high],
+    for name, bounds in _slice_bounds_for_lengths(lengths, contract.horizon).items():
+        chunks = [diff[i, low:high, :valid] for i, (low, high) in enumerate(bounds)]
+        window = (
+            np.concatenate(chunks, axis=0)
+            if chunks
+            else np.empty((0, valid), dtype=np.float64)
+        )
+        summary_rows = (
+            [bounds[0][0], bounds[0][1]]
+            if uniform_lengths
+            else [min(low for low, _ in bounds), max(high for _, high in bounds)]
+        )
+        slice_entry: dict[str, Any] = {
+            "rows": summary_rows,
             **_stats(window),
             "groups": _control_groups(window, contract),
             "per_dim_mae": _per_dim_mae(window),
         }
+        if not uniform_lengths:
+            slice_entry["per_sample_rows"] = [[low, high] for low, high in bounds]
+        slices[name] = slice_entry
 
     padding = None
     if diff.shape[-1] > valid:
@@ -1081,22 +1260,27 @@ def _gripper_block(
     domain = contract.gripper_domain
     if not all(domain in record.arrays for record in baseline):
         return None
+    lengths = [_effective_executed_steps(record, contract) for record in baseline]
     slices = {}
-    for name, (low, high) in contract.slices().items():
-        base = np.stack(
-            [
-                np.asarray(r.arrays[domain])[low:high, contract.gripper_dim]
-                for r in baseline
-            ]
+    for name, bounds in _slice_bounds_for_lengths(lengths, contract.horizon).items():
+        base_chunks = [
+            np.asarray(record.arrays[domain])[low:high, contract.gripper_dim]
+            for record, (low, high) in zip(baseline, bounds)
+        ]
+        cand_chunks = [
+            np.asarray(record.arrays[domain])[low:high, contract.gripper_dim]
+            for record, (low, high) in zip(candidate, bounds)
+        ]
+        base = (
+            np.concatenate(base_chunks, axis=0).astype(np.float64)
+            if base_chunks
+            else np.empty((0,), dtype=np.float64)
         )
-        cand = np.stack(
-            [
-                np.asarray(r.arrays[domain])[low:high, contract.gripper_dim]
-                for r in candidate
-            ]
+        cand = (
+            np.concatenate(cand_chunks, axis=0).astype(np.float64)
+            if cand_chunks
+            else np.empty((0,), dtype=np.float64)
         )
-        base = base.astype(np.float64)
-        cand = cand.astype(np.float64)
         usable = np.isfinite(base) & np.isfinite(cand)
         base_class = sign_class(base)
         cand_class = sign_class(cand)
@@ -1123,6 +1307,7 @@ def compare_outputs(
     """Compare two validated bundles and return the strict report."""
     validate_contract(baseline, candidate, contract)
 
+    executed_lengths = [_effective_executed_steps(r, contract) for r in baseline]
     available = [
         domain for domain in DOMAINS if all(domain in r.arrays for r in baseline)
     ]
@@ -1133,7 +1318,9 @@ def compare_outputs(
             continue
         base = np.stack([np.asarray(r.arrays[domain]) for r in baseline])
         cand = np.stack([np.asarray(r.arrays[domain]) for r in candidate])
-        domains[domain] = _domain_block(base, cand, contract)
+        domains[domain] = _domain_block(
+            base, cand, contract, executed_lengths=executed_lengths
+        )
 
     metric_domain = next(
         (
@@ -1145,7 +1332,7 @@ def compare_outputs(
     )
 
     samples = []
-    for base, cand in zip(baseline, candidate):
+    for base, cand, sample_executed in zip(baseline, candidate, executed_lengths):
         finite = True
         for domain in base.arrays:
             base_arr = np.asarray(base.arrays[domain], dtype=np.float64)
@@ -1164,6 +1351,7 @@ def compare_outputs(
                 np.asarray(base.arrays[domain])[None, ...],
                 np.asarray(cand.arrays[domain])[None, ...],
                 contract,
+                executed_lengths=[sample_executed],
             )
             for domain in sorted(base.arrays)
         }
@@ -1171,6 +1359,7 @@ def compare_outputs(
             {
                 "sample_id": base.sample_id,
                 "status": "ok" if finite else "non_finite",
+                "executed_steps": base.executed_steps,
                 "mae_executed_prefix": sample_domains[metric_domain]["slices"][
                     "executed_prefix"
                 ]["mae"],
@@ -1257,9 +1446,10 @@ def write_report(report: Mapping[str, Any], path: str | Path) -> None:
     target.parent.mkdir(parents=True, exist_ok=True)
     temporary = target.with_name(target.name + ".tmp")
     try:
-        temporary.write_text(
-            json.dumps(report, indent=2, allow_nan=False) + "\n", encoding="utf-8"
-        )
+        with temporary.open("w", encoding="utf-8") as handle:
+            handle.write(json.dumps(report, indent=2, allow_nan=False) + "\n")
+            handle.flush()
+            os.fsync(handle.fileno())
         os.replace(temporary, target)
     except BaseException:
         temporary.unlink(missing_ok=True)
@@ -1320,6 +1510,8 @@ def save_bundle(
     try:
         with temporary.open("wb") as handle:
             np.savez_compressed(handle, **payload)
+            handle.flush()
+            os.fsync(handle.fileno())
         os.replace(temporary, target)
     except BaseException:
         temporary.unlink(missing_ok=True)
