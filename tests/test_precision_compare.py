@@ -26,6 +26,7 @@ from apxinf_robo.precision_compare import (
     evaluate_gates,
     load_bundle,
     repeatability_block,
+    resolve_published_run,
     save_bundle,
     sign_class,
     validate_contract,
@@ -872,3 +873,298 @@ def test_prefix_gate_counts_only_per_sample_executed_steps() -> None:
     assert batch["samples"][0]["gripper"]["slices"]["executed_prefix"]["pairs"] == 2
     assert batch["samples"][1]["executed_steps"] == 5
     assert batch["samples"][1]["gripper"]["slices"]["executed_prefix"]["pairs"] == 5
+
+
+def _run_compare_cli_subprocess(
+    cli_args: list[str],
+) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(
+        [
+            sys.executable,
+            str(REPO / "scripts" / "compare_pi05_precision.py"),
+            "compare",
+            *cli_args,
+        ],
+        check=False,
+        cwd=REPO,
+        capture_output=True,
+        text=True,
+    )
+
+
+def _publish_tiny_generation(
+    cli,
+    *,
+    out_dir: Path,
+    run_id: str,
+    baseline_value: float,
+    candidate_value: float,
+    max_prefix_mae: float = 0.0,
+) -> int:
+    tiny = contract()
+    base_actions = np.full((tiny.horizon, tiny.valid_action_dim), baseline_value, dtype=np.float32)
+    cand_actions = np.full((tiny.horizon, tiny.valid_action_dim), candidate_value, dtype=np.float32)
+    hashes = {"observation": "obs-sha", "noise": "noise-sha", "run_id": run_id}
+    base_records = [SampleRecord("s0", "bf16", {"policy_actions": base_actions}, hashes=hashes)]
+    cand_records = [
+        SampleRecord("s0", "int8_dynamic", {"policy_actions": cand_actions}, hashes=hashes)
+    ]
+    report = compare_outputs(base_records, cand_records, tiny)
+    report["pairing"] = {"schema": "pi05_real_checkpoint_pairing_v1", "run_id": run_id}
+    args = cli.build_parser().parse_args(
+        [
+            "run",
+            "--model-dir",
+            "unused",
+            "--observations",
+            "unused",
+            "--sample-ids",
+            "s0",
+            "--noise",
+            "unused.npz",
+            "--horizon",
+            str(tiny.horizon),
+            "--executed-prefix",
+            str(tiny.executed_prefix),
+            "--full-action-dim",
+            str(tiny.full_action_dim),
+            "--valid-action-dim",
+            str(tiny.valid_action_dim),
+            "--gripper-dim",
+            str(tiny.gripper_dim),
+            "--precisions",
+            "bf16,int8_dynamic",
+            "--max-prefix-mae",
+            str(max_prefix_mae),
+            "--out",
+            str(out_dir),
+        ]
+    )
+    return cli._publish_generation(
+        report=report,
+        args=args,
+        labels=["bf16", "int8_dynamic"],
+        loaded_records=[base_records, cand_records],
+        run_id=run_id,
+    )
+
+
+def test_interrupt_after_pointer_switch_preserves_published_generation(
+    tmp_path: Path, monkeypatch
+) -> None:
+    import os as os_mod
+
+    cli = _cli()
+    out_dir = tmp_path / "published"
+    common_flags = [
+        "--horizon",
+        "4",
+        "--executed-prefix",
+        "2",
+        "--full-action-dim",
+        "10",
+        "--max-prefix-mae",
+        "0.0",
+    ]
+
+    # Generation 1: failing pair (MAE=1.0 > 0.0 -> exit 3).
+    assert (
+        _publish_tiny_generation(
+            cli,
+            out_dir=out_dir,
+            run_id="gen1-fail",
+            baseline_value=0.0,
+            candidate_value=1.0,
+        )
+        == 3
+    )
+
+    # Generation 2: passing pair (MAE=0.0). Wrap ONLY the final pointer replacement:
+    # call real os.replace first so the new pointer is installed, then raise KeyboardInterrupt.
+    real_replace = os_mod.replace
+    pointer_path = out_dir / "report.json"
+
+    def replace_then_interrupt(src, dst):
+        real_replace(src, dst)
+        if Path(dst) == pointer_path:
+            raise KeyboardInterrupt("simulated Ctrl+C immediately after pointer switch")
+
+    monkeypatch.setattr(cli.os, "replace", replace_then_interrupt)
+    with pytest.raises(KeyboardInterrupt, match="after pointer switch"):
+        _publish_tiny_generation(
+            cli,
+            out_dir=out_dir,
+            run_id="gen2-pass",
+            baseline_value=1.0,
+            candidate_value=1.0,
+        )
+
+    # A fresh reader process must open Generation 2 cleanly and reproduce its PASS verdict.
+    published = resolve_published_run(out_dir)
+    assert published.run_id == "gen2-pass"
+    assert published.baseline_path.is_file()
+    assert published.candidate_path.is_file()
+    assert published.report_path.is_file()
+    assert published.report["gates"]["status"] == "passed"
+
+    cmp_out = tmp_path / "fresh_reader_out"
+    completed = _run_compare_cli_subprocess(
+        ["--run", str(out_dir), "--out", str(cmp_out), *common_flags]
+    )
+    assert completed.returncode == 0, completed.stderr
+    cmp_report = json.loads((cmp_out / "report.json").read_text(encoding="utf-8"))
+    assert cmp_report["source_run"]["run_id"] == "gen2-pass"
+    assert Path(cmp_report["source_run"]["baseline_path"]).is_file()
+    assert Path(cmp_report["source_run"]["candidate_path"]).is_file()
+    assert cmp_report["gates"]["status"] == "passed"
+
+
+def test_compare_run_refuses_colliding_output_paths(tmp_path: Path) -> None:
+    cli = _cli()
+    out_dir = tmp_path / "published_pass"
+    common_flags = [
+        "--horizon",
+        "4",
+        "--executed-prefix",
+        "2",
+        "--full-action-dim",
+        "10",
+        "--max-prefix-mae",
+        "0.0",
+    ]
+    assert (
+        _publish_tiny_generation(
+            cli,
+            out_dir=out_dir,
+            run_id="gen-pass",
+            baseline_value=0.5,
+            candidate_value=0.5,
+        )
+        == 0
+    )
+    pointer = out_dir / "report.json"
+    original_bytes = pointer.read_bytes()
+    published = resolve_published_run(out_dir)
+
+    for colliding_out in (out_dir, pointer, published.report_path):
+        completed = _run_compare_cli_subprocess(
+            ["--run", str(out_dir), "--out", str(colliding_out), *common_flags]
+        )
+        assert completed.returncode == 1, completed.stdout + completed.stderr
+        assert "would overwrite" in completed.stderr
+        assert pointer.read_bytes() == original_bytes
+
+    # A subsequent comparison to a separate output still succeeds against the intact pointer.
+    separate_out = tmp_path / "separate_cmp"
+    ok = _run_compare_cli_subprocess(
+        ["--run", str(out_dir), "--out", str(separate_out), *common_flags]
+    )
+    assert ok.returncode == 0, ok.stderr
+    cmp_report = json.loads((separate_out / "report.json").read_text(encoding="utf-8"))
+    assert cmp_report["source_run"]["run_id"] == "gen-pass"
+    assert cmp_report["gates"]["status"] == "passed"
+
+
+def test_upgraded_output_dir_detects_stale_legacy_flat_bundles_and_allows_historical_runs(
+    tmp_path: Path,
+) -> None:
+    cli = _cli()
+    out_dir = tmp_path / "upgraded_dir"
+    out_dir.mkdir()
+    common_flags = [
+        "--horizon",
+        "4",
+        "--executed-prefix",
+        "2",
+        "--full-action-dim",
+        "10",
+        "--max-prefix-mae",
+        "0.0",
+    ]
+
+    # Seed legacy flat PASS files (previous README layout directly in out_dir/).
+    zeros = np.zeros((4, 7), dtype=np.float32)
+    legacy_base = out_dir / "baseline_bf16.npz"
+    legacy_cand = out_dir / "candidate_int8_dynamic.npz"
+    save_bundle(legacy_base, [record("s0", "bf16", zeros, observation="o", noise="n")])
+    save_bundle(
+        legacy_cand, [record("s0", "int8_dynamic", zeros, observation="o", noise="n")]
+    )
+    write_report({"schema": "pi05_cross_precision_v1", "status": "ok"}, out_dir / "report.json")
+
+    # Publish a new-format FAIL generation into the same directory.
+    assert (
+        _publish_tiny_generation(
+            cli,
+            out_dir=out_dir,
+            run_id="new-fail",
+            baseline_value=0.0,
+            candidate_value=1.0,
+        )
+        == 3
+    )
+
+    # Current-run public CLI command reports FAIL with the new run_id.
+    current_out = tmp_path / "cmp_current"
+    current = _run_compare_cli_subprocess(
+        ["--run", str(out_dir), "--out", str(current_out), *common_flags]
+    )
+    assert current.returncode == 3, current.stderr
+    current_report = json.loads((current_out / "report.json").read_text(encoding="utf-8"))
+    assert current_report["source_run"]["run_id"] == "new-fail"
+    assert current_report["gates"]["status"] == "failed"
+    assert Path(current_report["source_run"]["baseline_path"]).parent.name == "new-fail"
+
+    # Legacy flat-path invocation MUST NOT silently return the stale PASS (exit 0);
+    # it fails with exit 1 and points the caller to `compare --run`.
+    stale = _run_compare_cli_subprocess(
+        [
+            "--baseline",
+            str(legacy_base),
+            "--candidate",
+            str(legacy_cand),
+            "--out",
+            str(tmp_path / "cmp_legacy"),
+            *common_flags,
+        ]
+    )
+    assert stale.returncode == 1, stale.stdout + stale.stderr
+    assert "compare --run" in stale.stderr
+
+    # Publish a newer PASS generation and confirm explicit historical comparison of
+    # `runs/new-fail/` still works alongside current `compare --run`.
+    assert (
+        _publish_tiny_generation(
+            cli,
+            out_dir=out_dir,
+            run_id="new-pass",
+            baseline_value=1.0,
+            candidate_value=1.0,
+        )
+        == 0
+    )
+    hist_dir = out_dir / "runs" / "new-fail"
+    hist_out = tmp_path / "cmp_historical"
+    historical = _run_compare_cli_subprocess(
+        [
+            "--baseline",
+            str(hist_dir / "baseline_bf16.npz"),
+            "--candidate",
+            str(hist_dir / "candidate_int8_dynamic.npz"),
+            "--out",
+            str(hist_out),
+            *common_flags,
+        ]
+    )
+    assert historical.returncode == 3, historical.stderr
+    hist_report = json.loads((hist_out / "report.json").read_text(encoding="utf-8"))
+    assert hist_report["gates"]["status"] == "failed"
+
+    cur2_out = tmp_path / "cmp_current_pass"
+    cur2 = _run_compare_cli_subprocess(
+        ["--run", str(out_dir), "--out", str(cur2_out), *common_flags]
+    )
+    assert cur2.returncode == 0, cur2.stderr
+    cur2_report = json.loads((cur2_out / "report.json").read_text(encoding="utf-8"))
+    assert cur2_report["source_run"]["run_id"] == "new-pass"
+    assert cur2_report["gates"]["status"] == "passed"

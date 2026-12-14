@@ -168,6 +168,22 @@ def _write_text_fsync(path: Path, content: str) -> None:
         os.fsync(handle.fileno())
 
 
+def _pointer_references_run(pointer_target: Path, run_id: str) -> bool:
+    """Return True if ``pointer_target`` points to ``run_id`` or cannot be safely inspected."""
+    if not pointer_target.exists():
+        return False
+    try:
+        document = json.loads(pointer_target.read_text(encoding="utf-8"))
+    except Exception:  # noqa: BLE001 - fail safe: keep completed generation if uncertain
+        return True
+    if not isinstance(document, Mapping):
+        return True
+    published = document.get("published_run")
+    if not isinstance(published, Mapping):
+        return False
+    return published.get("run_id") == run_id
+
+
 def _publish_generation(
     *,
     report: dict,
@@ -183,6 +199,7 @@ def _publish_generation(
     gen_rel_dir = Path("runs") / run_id
     gen_dir = out_dir / gen_rel_dir
     pointer_tmp = out_dir / f".{pointer_target.name}.{run_id}.tmp"
+    pointer_switch_attempted = False
     try:
         gen_dir.mkdir(parents=True, exist_ok=True)
         bundle_paths: dict[str, Path] = {}
@@ -217,15 +234,51 @@ def _publish_generation(
         serialized = json.dumps(report, indent=2, allow_nan=False) + "\n"
         _write_text_fsync(gen_dir / pointer_target.name, serialized)
         _write_text_fsync(pointer_tmp, serialized)
-        # Single atomic commit point: readers resolving pointer_target see either
-        # the previous complete generation or this complete generation.
+        # Single atomic commit point: once we enter the pointer switch, never
+        # delete gen_dir unless we positively confirm the pointer still points
+        # elsewhere (and never delete on BaseException interrupts such as
+        # KeyboardInterrupt where the switch may already have succeeded).
+        pointer_switch_attempted = True
         os.replace(pointer_tmp, pointer_target)
-    except BaseException:
+    except BaseException as exc:
         pointer_tmp.unlink(missing_ok=True)
-        shutil.rmtree(gen_dir, ignore_errors=True)
+        if not pointer_switch_attempted or (
+            isinstance(exc, Exception)
+            and not _pointer_references_run(pointer_target, run_id)
+        ):
+            shutil.rmtree(gen_dir, ignore_errors=True)
         raise
     _print_summary(report, gate)
     return EXIT_OK if gate["status"] == "passed" else EXIT_GATE
+
+
+def _check_stale_legacy_bundle_paths(
+    baseline_path: Path, candidate_path: Path
+) -> None:
+    """Refuse legacy flat bundle paths beside a newer pointer-based ``report.json``."""
+    checked_dirs: set[Path] = set()
+    for raw_path in (baseline_path, candidate_path):
+        bundle_path = raw_path.resolve()
+        parent = bundle_path.parent
+        if parent in checked_dirs:
+            continue
+        checked_dirs.add(parent)
+        pointer = parent / "report.json"
+        if not pointer.is_file():
+            continue
+        try:
+            published = resolve_published_run(pointer)
+        except ContractError:
+            continue
+        if bundle_path not in {published.baseline_path, published.candidate_path}:
+            raise ContractError(
+                f"ambiguous upgraded output directory {parent}: {bundle_path.name!r} "
+                f"is a legacy flat bundle beside pointer {pointer} "
+                f"(current run_id={published.run_id!r} lives under "
+                f"{published.generation_dir}); migrate to `compare --run {parent}` "
+                "for the current published run, or pass explicit paths under "
+                "runs/<run_id>/ for historical comparisons"
+            )
 
 
 def _finish(report: dict, args: argparse.Namespace) -> int:
@@ -257,16 +310,38 @@ def cmd_compare(args: argparse.Namespace) -> int:
         return EXIT_CONTRACT
 
     try:
+        out_path = Path(args.out)
+        report_target = (
+            out_path / "report.json" if out_path.suffix != ".json" else out_path
+        ).resolve()
         if run_source is not None:
             published = resolve_published_run(run_source)
+            protected_inputs = {
+                published.pointer_path.resolve(),
+                published.report_path.resolve(),
+                published.baseline_path.resolve(),
+                published.candidate_path.resolve(),
+            }
+            if report_target in protected_inputs:
+                raise ContractError(
+                    f"compare --out destination {report_target} would overwrite "
+                    f"published run input {published.pointer_path}; pass a separate "
+                    "--out directory or filename"
+                )
             baseline_path: str | Path = published.baseline_path
             candidate_path: str | Path = published.candidate_path
             baseline_label = args.baseline_precision or published.baseline_precision
             candidate_label = args.candidate_precision or published.candidate_precision
         else:
             published = None
-            baseline_path = args.baseline
-            candidate_path = args.candidate
+            baseline_path = Path(args.baseline)
+            candidate_path = Path(args.candidate)
+            if report_target in {baseline_path.resolve(), candidate_path.resolve()}:
+                raise ContractError(
+                    f"compare --out destination {report_target} would overwrite an "
+                    "input bundle; pass a separate --out directory or filename"
+                )
+            _check_stale_legacy_bundle_paths(baseline_path, candidate_path)
             baseline_label = args.baseline_precision or "bf16"
             candidate_label = args.candidate_precision or "int8_dynamic"
         contract = _contract_from(
