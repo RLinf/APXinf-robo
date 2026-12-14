@@ -582,6 +582,97 @@ That is the published protocol: all 10 LIBERO-10 tasks x 50 episodes at seed 7
 - Runs are resumable: completed task/trial rows in the JSONL ledger are skipped,
   and the summary reports success rate alongside per-segment latency.
 
+### Precision comparison and mid-rollout capture
+
+To compare two precisions (for example `bf16` vs `int8_dynamic` or `fp8_static`)
+on identical mid-rollout LIBERO frames and saved latent noise:
+
+1. Capture mid-rollout observations and their paired `[horizon, model_action_dim]`
+   noise bank during an in-process rollout (`--dump-noise-bank` requires
+   `--dump-observations` and `--backend in-process`, and cannot be combined with
+   `--warm-start`):
+
+```bash
+apxinf-robo eval-libero --backend in-process --model-dir <path-to-model> \
+  --norm-stats <path-to-model>/norm_stats.json \
+  --precision bf16 --suite libero_10 --tasks 0 --trials-per-task 1 \
+  --dump-observations runs/obs_50 --dump-noise-bank runs/saved_noise.npz \
+  --results-jsonl runs/dump_results.jsonl --summary-json runs/dump_summary.json
+```
+
+2. Run strict paired inference across two report precision labels (`bf16`,
+   `int8_dynamic` -> engine `int8`, `fp8_static` -> engine `fp8`), or pass
+   `--precisions bf16,bf16 --repeatability-max-abs 1e-4` for same-precision
+   repeatability:
+
+```bash
+python scripts/compare_pi05_precision.py run \
+  --model-dir <path-to-model> --norm-stats <path-to-model>/norm_stats.json \
+  --observations runs/obs_50 --noise runs/saved_noise.npz \
+  --sample-ids mid-libero_10-task0-trial0-replan0002 \
+  --precisions bf16,int8_dynamic --max-prefix-mae 0.05 --out runs/paired
+```
+
+3. Compare a published paired run (resolving the atomic run pointer once) or
+   any two exported `.npz` bundles offline on CPU without a GPU or `apxinf`:
+
+```bash
+python scripts/compare_pi05_precision.py compare \
+  --run runs/paired \
+  --max-prefix-mae 0.05 --out runs/offline_cmp
+```
+
+Or pass explicit `--baseline` / `--candidate` `.npz` bundle paths directly:
+
+```bash
+python scripts/compare_pi05_precision.py compare \
+  --baseline runs/paired/runs/<run_id>/baseline_bf16.npz \
+  --candidate runs/paired/runs/<run_id>/candidate_int8_dynamic.npz \
+  --max-prefix-mae 0.05 --out runs/offline_cmp
+```
+
+Exit codes for `scripts/compare_pi05_precision.py`: `0` passed, `1` contract or
+data error, `2` inference error, `3` accuracy or repeatability gate failed.
+
+Prerequisites and notes:
+
+- **Tokenizer & quantization assets**: place `tokenizer.model` (or
+  `paligemma_tokenizer.model`) in `<path-to-model>` or pass `--tokenizer` /
+  `APXINF_TOKENIZER`; `fp8_static` uses `--calibration` or auto-discovered
+  `<path-to-model>/calibration.json` (Thor/SM110+ only). Resolved `calibration`
+  and `tactics` assets (with SHA-256 digests) are recorded under
+  `pairing.resolved_assets` in `report.json`.
+- **Sample IDs, executed prefix & atomic bundle publication**: discover captured
+  IDs from `runs/obs_50/manifest.jsonl`, which records each chunk's
+  `replan_steps` and actual `executed_steps` (including early termination). Both
+  `run` and `compare` fail closed if a sample's recorded `executed_steps`
+  exceeds `--executed-prefix`, and accumulate prefix errors and gripper sign
+  counts strictly over each sample's executed rows `[0, executed_steps)` (so
+  unexecuted steps in shortened chunks neither dilute MAE nor trigger false
+  failures). For existing captures without `executed_steps`, pass
+  `--executed-prefix` matching `--replan-steps` explicitly and account for
+  shortened chunks. `run --out runs/paired` writes `baseline_<label>.npz`,
+  `candidate_<label>.npz`, and `report.json` into an immutable generation
+  directory `runs/paired/runs/<run_id>/` and then atomically switches the single
+  pointer file `runs/paired/report.json` via `os.replace`; `compare --run`
+  resolves that pointer once per comparison and verifies both bundle digests and
+  `run_id`.
+- **Matching horizon & precision labels**: `--horizon` defaults to `50` and must
+  match the captured noise bank (for example pass `--horizon 10` if you captured
+  with `--action-horizon 10`). For offline `compare`, pass `--baseline-precision`
+  and `--candidate-precision` whenever comparing labels other than the default
+  `bf16` vs `int8_dynamic`.
+- **Scope of engine support & ledger isolation**: offline `compare` is
+  engine-agnostic and consumes compatible `.npz` action bundles from any
+  backend. Online paired `run` is ApxInf PI0.5-specific (with
+  `discrete_state=False`): it relies on ApxInf PI0.5 outputs
+  (`normalized_actions` and echoed `noise`) to verify identical latent noise and
+  compare normalized actions; those diagnostics stay local to the paired PI0.5
+  tool rather than extending the shared `Policy` contract. `--dump-noise-bank`
+  is ApxInf-only and tags `results.jsonl` (`dump_noise_bank: true` plus stride
+  and cap settings) so noise-injected dumps cannot be mixed with standard or
+  legacy evaluation ledgers.
+
 
 ## Benchmark
 
