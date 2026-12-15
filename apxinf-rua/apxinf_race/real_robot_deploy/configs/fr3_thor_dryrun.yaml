@@ -1,0 +1,5 @@
+# DRY-RUN WIRING TESTS ONLY: provisional, not measured camera calibration. Never use for physical motion.
+perception:
+  calibration:
+    external: ../calib_provisional/PROVISIONAL_external.yaml
+    wrist: ../calib_provisional/PROVISIONAL_wrist.yaml

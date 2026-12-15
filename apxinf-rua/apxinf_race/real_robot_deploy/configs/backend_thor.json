@@ -1,0 +1,11 @@
+{
+  "_about": "Backend settings for Franka FR3 on Jetson Thor, loaded by start_env_server.sh. Fill in robot_ip and RealSense serial numbers (or pass FR3_ROBOT_IP / FR3_WRIST_CAMERA_SERIAL / FR3_EXTERNAL_CAMERA_SERIAL via environment variables). home_tool_pose = episode start pose [x, y, z, qx, qy, qz, qw] in base frame (z = fingertip height above table).",
+  "robot_ip": "<YOUR_FR3_FCI_IP>",
+  "cameras": {
+    "wrist_1": {"serial": "<WRIST_REALSENSE_SERIAL>", "main": true},
+    "third_person": {"serial": "<EXTERNAL_REALSENSE_SERIAL>", "main": false}
+  },
+  "home_tool_pose": [0.40, 0.0, 0.20, 0.991277, -0.131798, 0.0, 0.0],
+  "travel_z_m": 0.20,
+  "reset_moves": false
+}

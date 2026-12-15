@@ -1,0 +1,15 @@
+parameters:
+  eye_on_hand: false
+  robot_base_frame: fr3_link0
+  robot_effector_frame: fr3_tool_point
+  tracking_base_frame: third_person_color_optical_frame
+  tracking_marker_frame: blue_cube
+  namespace: fr3_thor_self_calibration
+transformation:
+  x: 0.957400
+  y: -0.073199
+  z: 0.656380
+  qx: 0.67302917
+  qy: 0.68738013
+  qz: -0.17954994
+  qw: -0.20567476

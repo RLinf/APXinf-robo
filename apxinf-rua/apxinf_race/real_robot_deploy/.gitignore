@@ -1,0 +1,14 @@
+# Secrets (never commit real API keys or private relay URLs)
+secrets/*.env
+!secrets/*.env.example
+
+# Runtime outputs, logs, caches, and local virtualenvs
+logs/
+runs/
+work/
+trt_cache/
+venv/
+venv_cv/
+*.tgz
+__pycache__/
+*.pyc

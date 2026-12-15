@@ -1,0 +1,78 @@
+# Task definitions for the Franka FR3 tabletop benchmark rig (loaded by tasks.py).
+# Add or adjust tasks here without code changes.
+scene_notes:
+  - "The table top is white. Objects stand on the table inside the reachable area in front of the robot."
+
+tasks:
+  0:
+    name: rig_check
+    instruction: >
+      Check the rig without touching any object: read the state and both camera images, raise the tool point by 0.02 m,
+      rotate the wrist by +0.2 rad and back, close and open the gripper once, and return the tool point to where it started.
+    success_criteria: >
+      Each command reports that it was carried out, the state after each command agrees with it, and the tool point ends
+      within 0.005 m of its starting position with the gripper open.
+    constraints:
+      - "Do not descend below the starting height and do not approach any object."
+      - "If a result says dry_run, the arm did not move: report that with finish status 'stuck' instead of claiming success."
+    setup: "不用准备，夹爪下方别放东西。机械臂会自己回到起始位。"
+    operator_zh: "整机自检，不抓任何东西：上升 2 cm → 手腕转约 11° 再转回 → 夹爪在空中合一次、张开一次 → 回到起点。夹爪在空中合拢是正常的。这几个动作都做了、最后回到起点且夹爪张开，就按 s。"
+
+  1:
+    name: cube_onto_plate
+    instruction: "Pick up the blue cube from the table and put it on the green plate."
+    success_criteria: "The blue cube rests on the green plate, the gripper is open and no longer touches the cube."
+    objects:
+      - "Blue cube: 0.03 m on each side; its top face is 0.03 m above the table."
+      - "Green plate: a round shallow plate, roughly 0.18 m across, standing on the table."
+    constraints:
+      - "Carry the cube at least 0.10 m above the table."
+      - "Set the cube down gently: lower it over the middle of the plate until it touches (lower_until_contact with the cube held), then open the gripper."
+    setup: "蓝方块和绿盘子放在白桌面上，相距 15–45 cm，都在固定相机画面里、机械臂够得着的范围内（基座前方 25–75 cm，左右各 45 cm 以内）。机械臂会自己回到起始位，不用手动调。"
+    operator_zh: "把蓝方块抓起来放到绿盘子上。正常过程：移到方块上方 → 下降到指尖离桌面约 1.5 cm → 合爪 → 抬到 10 cm 以上 → 分两段移到盘子上方 → 慢慢下放到方块碰到盘子 → 张开 → 抬起。方块最后留在盘子上、夹爪已松开，就按 s。"
+
+  2:
+    name: two_cubes_onto_plate
+    instruction: "There are two blue cubes on the table. Put both of them on the green plate, one after the other."
+    success_criteria: "Both blue cubes rest on the green plate, the gripper is open and touches neither cube."
+    objects:
+      - "Two blue cubes: 0.03 m on each side; each top face is 0.03 m above the table."
+      - "Green plate: a round shallow plate, roughly 0.18 m across, standing on the table."
+    constraints:
+      - "Carry a cube at least 0.10 m above the table."
+      - "Set each cube down gently: lower it over the plate until it touches (lower_until_contact with the cube held), then open the gripper."
+      - "Leave room for the second cube: put the two cubes about 0.05 m apart on the plate, offset across the finger line (the open fingers need about 0.06 m of free space on each side along the finger line)."
+    setup: "两个蓝方块和绿盘子放在白桌面上：方块之间隔开 10 cm 以上，离盘子 15–45 cm，都在固定相机画面里。每一轮开始前把方块放回同样的位置（桌上的记号）。机械臂会自己回到起始位。"
+    operator_zh: "把两个蓝方块先后抓起来放到绿盘子上（抓一个、放下、再抓另一个）。两个方块最后都在盘子上、夹爪已松开，就按 s；只放上去一个算失败，请在备注里写“放上 1 个”。"
+
+  3:
+    # Spelling task on the 26-letter wooden puzzle board. The target word comes from FR3_WORD (live_episode.sh --word; default DAI).
+    # Letters are grasped and placed via pick_flat / place_flat (FR3_FLAT=1, enabled automatically for task 3 by live_episode.sh):
+    # pick_flat refines alignment from the wrist camera and narrows the finger gap before descending so the fingertips clear adjacent rows.
+    name: spell_word
+    instruction: >
+      A wooden board on the table holds the 26 capital letters A to Z, each lying in its own recess. Spell the word "{WORD}":
+      take the letters {LETTERS} out of the board, one at a time and in this order, and lay them on the free table to the left
+      of the board in image_cam (smaller y), so that the word reads left to right in image_cam. Put them down at these places
+      on the free table (these are the DESTINATIONS, where each letter must end up; the letters are NOT there now, they are in
+      the board): {SLOTS}.
+    success_criteria: >
+      The letters {LETTERS} lie flat on the table in one row left of the board, in this order from left to right in image_cam,
+      turned the same way as they were on the board and not overlapping; all other letters are still in the board; the gripper
+      is open and touches nothing.
+    objects:
+      - "Board: about 0.29 m by 0.22 m, lying flat on the table. Its letters stand in four rows (6, 7, 7 and 6 letters) in alphabetical order; row centres are 0.052 m apart in x, letter centres in a row about 0.04 m apart in y."
+      - "Letters: flat wooden pieces, about 0.035 to 0.040 m long in x and 0.033 to 0.044 m wide in y (the I only 0.016 m wide), each of one colour. Each lies in a recess of its own shape and sticks out 0.005 m above the board surface; its top is about 0.009 m above the table."
+      - "Under each letter the board is printed in a similar colour: the print shows through the holes of letters such as A, B and D, and an empty recess is NOT a letter."
+      - "Free space: a strip of bare wood about 0.012 to 0.017 m wide between two rows; between neighbours in a row often only a few millimetres."
+      - "The four black-and-white square tags on the table are fixed reference marks: do not touch or cover them."
+    constraints:
+      - "Finger line along x: the rows run along y, so the only free surface beside a letter is the strip of bare wood between two rows. Once, before the first letter, rotate_wrist until state.finger_line_angle_rad is within 0.05 of 0, and keep it so for the whole task. Never rotate the wrist while a letter is held."
+      - "Measure a letter with back_project on image_cam (camera 'third_person'), at the pixel in the middle of the letter and with height_m = 0.009. Measure all {N} letters on the image of step 0, before the arm hides the board. A pixel that is 0.02 m off lands on the neighbouring letter: check that each measured point fits the alphabetical layout of the board."
+      - "For each letter, in the order {LETTERS}: move_to its measured x and y at z = 0.12, then call pick_flat. It moves the fingers exactly over the letter below (do NOT correct the position yourself) and lifts the letter to z = 0.15. Then check in the latest image_cam that the recess of the WANTED letter is now empty; object.colour in the result is a rough colour name (pink, magenta and red can be confused, and so can light blue and blue): use it as a hint only."
+      - "If pick_flat returns grasped false, do what its what_to_do says. 'No object below' or 'too far' means the letter is not where it was measured, because the board can slide when a letter is pulled out: measure that letter again on the LATEST image_cam (leave out step) and never reuse a point measured before the board moved. After 'a fingertip came down on top of something' or 'closed on nothing', simply call pick_flat again."
+      - "With the letter held, move_to its destination at z = 0.15 (one move; it may be up to 0.6 m long) and call place_flat. The destinations are {PITCH_CM} cm apart: place each letter exactly at its own, so that the open fingers clear the letters already placed."
+      - "If a letter falls, it lies on the table or on the board: measure it again on the latest image_cam and take it like any other letter. Only if it lies on top of other letters (pick_flat refuses there) use set_finger_gap, lower_until_contact and close_gripper yourself."
+      - "Never push sideways or scrape over the board."
+    setup: "字母板平放在桌上（基座前方 37–61 cm、中线右侧 0–29 cm），字母在相机画面里是正的（A 在画面左上角）。板子四角用胶带固定在桌面防止拉出字母时移位。26 个字母都放回槽里、压平。板子左边的桌面清空（不放盘子和方块），不要盖住四个定位码。"
+    operator_zh: "从字母板里依次夹出 {WORD} 的 {N} 个字母（{LETTERS}），摆到板子左边的桌面上排成一行，在相机画面里从左到右读。开始时手腕先转到两指沿前后方向。每个字母：手臂到字母上方 12 cm，用腕部相机把两指前后对准字母（自己小幅平移，最多 2 cm），夹爪收到比字母长约 1.2 cm，慢慢下到板面、合拢、抬到 15 cm；然后一步移到左边的位置，慢慢放下、松开、抬起。如果指尖压在了字母上，它不会合拢，会抬起来重新对准。全部摆好、顺序对、字母正放不重叠、其他字母没被碰出槽、夹爪已松开，就按 s。夹错字母、掉落、顺序不对、碰乱了别的字母都按 f，并在备注里写清是第几个字母、出了什么事。"

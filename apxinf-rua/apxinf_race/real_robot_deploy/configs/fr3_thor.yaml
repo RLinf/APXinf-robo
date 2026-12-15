@@ -1,0 +1,6 @@
+# FR3 on Jetson Thor - planner-side robot config for RPent (--robot fr3 --env-endpoint http://127.0.0.1:18910).
+# Relative paths under perception.calibration are resolved relative to this config file's directory.
+perception:
+  calibration:
+    external: ../calib/fr3_external_cube_eye_on_base.yaml
+    wrist: ../calib/fr3_wrist_cube_eye_on_hand.yaml

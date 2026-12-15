@@ -1,0 +1,15 @@
+parameters:
+  eye_on_hand: true
+  robot_base_frame: fr3_link0
+  robot_effector_frame: fr3_tool_point
+  tracking_base_frame: wrist_1_color_optical_frame
+  tracking_marker_frame: none
+  namespace: PROVISIONAL_not_measured
+transformation:
+  x: 0.000000
+  y: -0.090000
+  z: -0.190000
+  qx: -0.25881905
+  qy: 0.00000000
+  qz: 0.00000000
+  qw: 0.96592583
