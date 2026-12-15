@@ -2,6 +2,9 @@
 
 **APXInf-RACE** is an edge-cloud collaborative agentic runtime and hardware-aware serving stack for long-horizon robotic manipulation. It pairs a fast on-device Vision-Language Model (**Qwen3.6-35B-A3B NVFP4** served by **[ApxInf](https://github.com/infinigence/ApxInf)** on **NVIDIA Jetson Thor** or local GPUs) with sparse, budgeted escalation to a frontier cloud planner (**GPT-6**).
 
+<img width="2551" height="1225" alt="image" src="https://github.com/user-attachments/assets/5af3dee6-114b-4e0e-a9fc-7fb081e5ed4a" />
+
+
 ---
 
 ## Architecture Overview
