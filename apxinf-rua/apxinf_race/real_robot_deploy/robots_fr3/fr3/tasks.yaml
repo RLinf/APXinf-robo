@@ -1,5 +1,5 @@
-# Tasks for the FR3 rig (paper session). Task 0 is the wiring / smoke task. Tasks 1+ are DRAFTS until the user fixes the
-# paper's real-robot task set; add tasks here, no code change needed (see tasks.py for the format).
+# Task definitions for the Franka FR3 tabletop benchmark rig (loaded by tasks.py).
+# Add or adjust tasks here without code changes.
 scene_notes:
   - "The table top is white. Objects stand on the table inside the reachable area in front of the robot."
 
@@ -46,14 +46,9 @@ tasks:
     operator_zh: "把两个蓝方块先后抓起来放到绿盘子上（抓一个、放下、再抓另一个）。两个方块最后都在盘子上、夹爪已松开，就按 s；只放上去一个算失败，请在备注里写“放上 1 个”。"
 
   3:
-    # Spelling task on the alphabet puzzle board. The word comes from FR3_WORD (live_episode.sh --word; default DAI).
-    # v2 (2026-11-24, after the first live try at 18:43): fully open fingers (8 cm) landed on the letters of the neighbouring rows.
-    # v3 (2026-11-24, after the hybrid run at 19:12: 2 of 3 letters, ended by the 20-minute limit): the fingers were 3 to 7 mm off
-    # along their line (the fixed camera's depth), nothing corrected it, and the board slid when a letter was pulled. The letters
-    # are now taken with pick_flat / place_flat (FR3_FLAT=1, set by live_episode.sh for this task): pick_flat centres the fingers
-    # on the letter from the wrist camera's picture and checks where the fingertips will come down.
-    # v3 ran live at 21:03: success, DAI in 290 s and 22 decisions. v3.1 (same evening): the places to put the letters are called
-    # destinations (in both hybrid runs the small model took "D at x = 0.50, y = -0.310" for where D lies and lost 6 decisions).
+    # Spelling task on the 26-letter wooden puzzle board. The target word comes from FR3_WORD (live_episode.sh --word; default DAI).
+    # Letters are grasped and placed via pick_flat / place_flat (FR3_FLAT=1, enabled automatically for task 3 by live_episode.sh):
+    # pick_flat refines alignment from the wrist camera and narrows the finger gap before descending so the fingertips clear adjacent rows.
     name: spell_word
     instruction: >
       A wooden board on the table holds the 26 capital letters A to Z, each lying in its own recess. Spell the word "{WORD}":
@@ -79,5 +74,5 @@ tasks:
       - "With the letter held, move_to its destination at z = 0.15 (one move; it may be up to 0.6 m long) and call place_flat. The destinations are {PITCH_CM} cm apart: place each letter exactly at its own, so that the open fingers clear the letters already placed."
       - "If a letter falls, it lies on the table or on the board: measure it again on the latest image_cam and take it like any other letter. Only if it lies on top of other letters (pick_flat refuses there) use set_finger_gap, lower_until_contact and close_gripper yourself."
       - "Never push sideways or scrape over the board."
-    setup: "字母板平放在桌上（基座前方 37–61 cm、中线右侧 0–29 cm），字母在相机画面里是正的（A 在画面左上角）。板子要粘牢（双面胶或胶带压住四角）：上一轮夹字母时板子被带着滑了约 3 cm。26 个字母都放回槽里、压平。板子左边的桌面清空（不放盘子和方块），不要盖住四个定位码。"
+    setup: "字母板平放在桌上（基座前方 37–61 cm、中线右侧 0–29 cm），字母在相机画面里是正的（A 在画面左上角）。板子四角用胶带固定在桌面防止拉出字母时移位。26 个字母都放回槽里、压平。板子左边的桌面清空（不放盘子和方块），不要盖住四个定位码。"
     operator_zh: "从字母板里依次夹出 {WORD} 的 {N} 个字母（{LETTERS}），摆到板子左边的桌面上排成一行，在相机画面里从左到右读。开始时手腕先转到两指沿前后方向。每个字母：手臂到字母上方 12 cm，用腕部相机把两指前后对准字母（自己小幅平移，最多 2 cm），夹爪收到比字母长约 1.2 cm，慢慢下到板面、合拢、抬到 15 cm；然后一步移到左边的位置，慢慢放下、松开、抬起。如果指尖压在了字母上，它不会合拢，会抬起来重新对准。全部摆好、顺序对、字母正放不重叠、其他字母没被碰出槽、夹爪已松开，就按 s。夹错字母、掉落、顺序不对、碰乱了别的字母都按 f，并在备注里写清是第几个字母、出了什么事。"

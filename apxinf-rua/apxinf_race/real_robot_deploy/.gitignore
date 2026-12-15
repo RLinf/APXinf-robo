@@ -9,8 +9,6 @@ work/
 trt_cache/
 venv/
 venv_cv/
-code_a3b/
 *.tgz
 __pycache__/
 *.pyc
-GPU_BUSY

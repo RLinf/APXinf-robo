@@ -1,4 +1,4 @@
-"""FR3-on-the-Thor robot package for RPent (paper session, 2026-11-21).
+"""Franka FR3 on Jetson Thor robot extension package for RPent.
 
 One Franka FR3 with a Franka Hand and two RealSense cameras, driven by our own backend (fr3_env_server.py).
 No VLA: the planner works with bounded, force-guarded primitives only. The package lives outside the planner

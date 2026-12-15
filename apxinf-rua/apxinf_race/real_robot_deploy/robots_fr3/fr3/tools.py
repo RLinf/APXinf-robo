@@ -15,7 +15,6 @@ from collections.abc import Sequence
 from typing import Any
 
 import numpy as np
-
 from robots.franka.tools import (  # noqa: F401  (re-exported: the toolkit looks these up on this module)
     FrankaPrimitives,
     coerce_vec3,
@@ -24,6 +23,7 @@ from robots.franka.tools import (  # noqa: F401  (re-exported: the toolkit looks
     view_env_state,
 )
 from rpent.utils.logging import get_output_dir
+
 
 def _env_number(name: str, default: float, lo: float, hi: float) -> float:
     """A number from the environment, clamped to [lo, hi]; the default when unset or unreadable."""
@@ -58,8 +58,18 @@ FINGER_GAP = int(_env_number("FR3_FINGER_GAP", 0, 0, 1)) == 1
 #: It also lets back_project take the object's known top height instead of the depth image. Needs FR3_FINGER_GAP's backend command.
 FLAT = int(_env_number("FR3_FLAT", 0, 0, 1)) == 1
 #: The tools that move the arm or the gripper.
-ACTION_TOOLS = ("move_to", "rotate_wrist", "lower_until_contact", "open_gripper", "close_gripper", "grasp_here", "place_here",
-                "set_finger_gap", "pick_flat", "place_flat")
+ACTION_TOOLS = (
+    "move_to",
+    "rotate_wrist",
+    "lower_until_contact",
+    "open_gripper",
+    "close_gripper",
+    "grasp_here",
+    "place_here",
+    "set_finger_gap",
+    "pick_flat",
+    "place_flat",
+)
 #: Height (m) the bundled actions lift to when they are done.
 LIFT_Z_M = 0.15
 #: place_here first goes down at normal (guarded) speed to this fingertip height, then feels for the surface with ONE slow
@@ -96,16 +106,28 @@ FLAT_MAX_RELEASE_Z_M = 0.020
 #: Extra sentences for the tool descriptions when one reply may hold several motion or gripper calls (empty otherwise).
 _CHAIN = ACTIONS_PER_REPLY > 1
 _HINT_CLOSE = (
-    " Grasping is THREE calls sent together in ONE reply, without waiting in between: move_to straight down around the "
-    "object, close_gripper, move_to straight up. If the grasp holds nothing, the lift is skipped automatically."
-) if _CHAIN else ""
+    (
+        " Grasping is THREE calls sent together in ONE reply, without waiting in between: move_to straight down around the "
+        "object, close_gripper, move_to straight up. If the grasp holds nothing, the lift is skipped automatically."
+    )
+    if _CHAIN
+    else ""
+)
 _HINT_OPEN = (
-    " Placing is sent together in ONE reply, without waiting in between: move_to above the target, lower_until_contact, "
-    "open_gripper, move_to straight up. If an earlier call of the reply fails, the later ones are skipped automatically."
-) if _CHAIN else ""
+    (
+        " Placing is sent together in ONE reply, without waiting in between: move_to above the target, lower_until_contact, "
+        "open_gripper, move_to straight up. If an earlier call of the reply fails, the later ones are skipped automatically."
+    )
+    if _CHAIN
+    else ""
+)
 _HINT_MOVE = (
-    f" One reply may contain up to {ACTIONS_PER_REPLY} motion or gripper calls; they run in order."
-) if _CHAIN else ""
+    (
+        f" One reply may contain up to {ACTIONS_PER_REPLY} motion or gripper calls; they run in order."
+    )
+    if _CHAIN
+    else ""
+)
 
 TOOLS_SPEC = [
     {
@@ -116,7 +138,10 @@ TOOLS_SPEC = [
             "image_wrist looks straight down from the hand; image_cam is the fixed external camera that sees the whole table. "
             "Every motion tool returns this same snapshot, so call it only for step 0 or to look at an older step."
         ),
-        "input_schema": {"type": "object", "properties": {"step": {"type": "integer", "default": -1}}},
+        "input_schema": {
+            "type": "object",
+            "properties": {"step": {"type": "integer", "default": -1}},
+        },
     },
     {
         "name": "back_project",
@@ -150,7 +175,14 @@ TOOLS_SPEC = [
         ),
         "input_schema": {
             "type": "object",
-            "properties": {"xyz": {"type": "array", "items": {"type": "number"}, "minItems": 3, "maxItems": 3}},
+            "properties": {
+                "xyz": {
+                    "type": "array",
+                    "items": {"type": "number"},
+                    "minItems": 3,
+                    "maxItems": 3,
+                }
+            },
             "required": ["xyz"],
         },
     },
@@ -163,7 +195,10 @@ TOOLS_SPEC = [
         ),
         "input_schema": {
             "type": "object",
-            "properties": {"delta_yaw": {"type": ["number", "null"]}, "target_yaw": {"type": ["number", "null"]}},
+            "properties": {
+                "delta_yaw": {"type": ["number", "null"]},
+                "target_yaw": {"type": ["number", "null"]},
+            },
         },
     },
     {
@@ -181,14 +216,16 @@ TOOLS_SPEC = [
     },
     {
         "name": "open_gripper",
-        "description": "Open the gripper fully (0.08 m between the fingers)." + _HINT_OPEN,
+        "description": "Open the gripper fully (0.08 m between the fingers)."
+        + _HINT_OPEN,
         "input_schema": {"type": "object", "properties": {}},
     },
     {
         "name": "close_gripper",
         "description": (
             "Close the gripper with a gentle grasp force. The result reports gripper_width_m and holding_object "
-            "(true when the fingers stopped on something between 0.006 and 0.07 m wide)." + _HINT_CLOSE
+            "(true when the fingers stopped on something between 0.006 and 0.07 m wide)."
+            + _HINT_CLOSE
         ),
         "input_schema": {"type": "object", "properties": {}},
     },
@@ -206,7 +243,11 @@ SKILL_TOOLS_SPEC = [
             "each step did. If the descent is stopped by a contact the arm stays there with the gripper open; if the "
             "fingers close on nothing the gripper is opened again and the arm returns to its start height."
         ),
-        "input_schema": {"type": "object", "properties": {"grasp_z": {"type": "number"}}, "required": ["grasp_z"]},
+        "input_schema": {
+            "type": "object",
+            "properties": {"grasp_z": {"type": "number"}},
+            "required": ["grasp_z"],
+        },
     },
     {
         "name": "place_here",
@@ -219,7 +260,10 @@ SKILL_TOOLS_SPEC = [
             "lower one saves time. Returns placed, released_at_z and what each step did. If no surface is felt the arm "
             "stops and keeps holding the object."
         ),
-        "input_schema": {"type": "object", "properties": {"approach_z": {"type": ["number", "null"]}}},
+        "input_schema": {
+            "type": "object",
+            "properties": {"approach_z": {"type": ["number", "null"]}},
+        },
     },
 ]
 if SKILLS:
@@ -241,7 +285,10 @@ FLAT_TOOLS_SPEC = [
             f"fingertip came down on top of something, and it refuses an object whose centre is more than {FLAT_MAX_OFFSET_ACROSS_M} m beside "
             f"the tool point (or {FLAT_MAX_OFFSET_ALONG_M} m along the finger line): it could be a neighbour of the one you meant."
         ),
-        "input_schema": {"type": "object", "properties": {"top_z": {"type": "number", "default": 0.009}}},
+        "input_schema": {
+            "type": "object",
+            "properties": {"top_z": {"type": "number", "default": 0.009}},
+        },
     },
     {
         "name": "place_flat",
@@ -264,9 +311,16 @@ _BACK_PROJECT_HEIGHT = (
 if FLAT:
     for _spec in TOOLS_SPEC:
         if _spec["name"] == "back_project":
-            # the default text says a wrong z leaves x and y right; from the slanted fixed camera it does not (measured 2026-11-24)
-            _spec["description"] = _spec["description"].replace("; a wrong z does not make x and y wrong", "") + _BACK_PROJECT_HEIGHT
-            _spec["input_schema"]["properties"]["height_m"] = {"type": ["number", "null"]}
+            # From the slanted fixed camera, a height error shifts x and y as well.
+            _spec["description"] = (
+                _spec["description"].replace(
+                    "; a wrong z does not make x and y wrong", ""
+                )
+                + _BACK_PROJECT_HEIGHT
+            )
+            _spec["input_schema"]["properties"]["height_m"] = {
+                "type": ["number", "null"]
+            }
     TOOLS_SPEC = TOOLS_SPEC + FLAT_TOOLS_SPEC
 
 FINGER_GAP_TOOL_SPEC = {
@@ -277,7 +331,11 @@ FINGER_GAP_TOOL_SPEC = {
         "the arm stays. Afterwards gripper_open is true, holding_object is false and gripper_width_m shows the distance. Then "
         "descend and call close_gripper to grasp. open_gripper returns to the full opening."
     ),
-    "input_schema": {"type": "object", "properties": {"width_m": {"type": "number"}}, "required": ["width_m"]},
+    "input_schema": {
+        "type": "object",
+        "properties": {"width_m": {"type": "number"}},
+        "required": ["width_m"],
+    },
 }
 if FINGER_GAP:
     TOOLS_SPEC = TOOLS_SPEC + [FINGER_GAP_TOOL_SPEC]
@@ -359,7 +417,11 @@ class Fr3Primitives(FrankaPrimitives):
                 if not lo <= float(value) <= hi:
                     raise ValueError(
                         f"target {axis} = {float(value):.3f} m is outside the workspace box [{lo}, {hi}] for the tool point"
-                        + (" (z is the fingertip height above the table; the lowest allowed is just above it)" if axis == "z" and value < lo else "")
+                        + (
+                            " (z is the fingertip height above the table; the lowest allowed is just above it)"
+                            if axis == "z" and value < lo
+                            else ""
+                        )
                     )
 
     # ---- motion
@@ -379,7 +441,13 @@ class Fr3Primitives(FrankaPrimitives):
                 "Go through an intermediate waypoint."
             )
         if distance < 0.0015:
-            return {"reached": True, "target_xyz": _round(target), "final_xyz": _round(start), "distance_to_target_m": round(distance, 4), "sub_moves": 0}
+            return {
+                "reached": True,
+                "target_xyz": _round(target),
+                "final_xyz": _round(start),
+                "distance_to_target_m": round(distance, 4),
+                "sub_moves": 0,
+            }
         step_limit = float(self._limits().get("max_move_per_call_m") or 0.15) - 0.002
         n = max(1, math.ceil(distance / step_limit))
         results: list[dict[str, Any]] = []
@@ -391,7 +459,11 @@ class Fr3Primitives(FrankaPrimitives):
             results.append(result)
             if result.get("dry_run"):
                 break
-            if result.get("stopped_by_contact") or "exception" in result or not result.get("ok"):
+            if (
+                result.get("stopped_by_contact")
+                or "exception" in result
+                or not result.get("ok")
+            ):
                 stopped = True
                 break
         final = self.env.tool_xyz()
@@ -406,32 +478,51 @@ class Fr3Primitives(FrankaPrimitives):
         last = results[-1]
         if last.get("stopped_by_contact"):
             out["stopped_by_contact"] = True
-            out["note"] = "the motion stopped early because the arm felt a contact; do not push further in this direction"
+            out["note"] = (
+                "the motion stopped early because the arm felt a contact; do not push further in this direction"
+            )
         if "exception" in last:
             out["robot_exception"] = last["exception"]
         if self._dry(*results):
-            out.update(reached=False, dry_run=True, note="dry-run backend: the command was checked and logged, the arm did not move")
+            out.update(
+                reached=False,
+                dry_run=True,
+                note="dry-run backend: the command was checked and logged, the arm did not move",
+            )
         return out
 
     @_tracked("rotate_wrist")
-    def rotate_wrist(self, delta_yaw: float | None = None, target_yaw: float | None = None) -> dict[str, Any]:
+    def rotate_wrist(
+        self, delta_yaw: float | None = None, target_yaw: float | None = None
+    ) -> dict[str, Any]:
         self._check_cancelled()
         if (delta_yaw is None) == (target_yaw is None):
             raise ValueError("give exactly one of delta_yaw or target_yaw")
         current = float(self.env.get_robot_state()["yaw_from_home_rad"] or 0.0)
-        delta = float(delta_yaw) if delta_yaw is not None else float(target_yaw) - current
+        delta = (
+            float(delta_yaw) if delta_yaw is not None else float(target_yaw) - current
+        )
         if not math.isfinite(delta):
             raise ValueError("the yaw must be a finite number")
         if abs(delta) > MAX_ROTATE_RAD + 1e-6:
-            raise ValueError(f"one rotate_wrist may turn at most {MAX_ROTATE_RAD} rad; requested {delta:.2f} rad")
-        lo, hi = (float(v) for v in (self._limits().get("yaw_range_rad") or (-1.7, 1.7)))
+            raise ValueError(
+                f"one rotate_wrist may turn at most {MAX_ROTATE_RAD} rad; requested {delta:.2f} rad"
+            )
+        lo, hi = (
+            float(v) for v in (self._limits().get("yaw_range_rad") or (-1.7, 1.7))
+        )
         if not lo <= current + delta <= hi:
             raise ValueError(
                 f"the wrist would be at {current + delta:.2f} rad from its home yaw; the allowed range is [{lo}, {hi}]. "
                 "The gripper is symmetric: a yaw differing by pi (3.14 rad) gives the same grasp."
             )
         if abs(delta) < 0.005:
-            return {"reached": True, "yaw_from_home_rad": round(current, 4), "requested_delta_yaw": round(delta, 4), "sub_moves": 0}
+            return {
+                "reached": True,
+                "yaw_from_home_rad": round(current, 4),
+                "requested_delta_yaw": round(delta, 4),
+                "sub_moves": 0,
+            }
         step_limit = float(self._limits().get("max_yaw_per_call_rad") or 0.8) - 0.01
         n = max(1, math.ceil(abs(delta) / step_limit))
         results: list[dict[str, Any]] = []
@@ -443,7 +534,9 @@ class Fr3Primitives(FrankaPrimitives):
                 break
         final = float(self.env.get_robot_state()["yaw_from_home_rad"] or 0.0)
         out: dict[str, Any] = {
-            "reached": bool(abs(final - (current + delta)) <= 0.05) and len(results) == n and bool(results[-1].get("ok")),
+            "reached": bool(abs(final - (current + delta)) <= 0.05)
+            and len(results) == n
+            and bool(results[-1].get("ok")),
             "yaw_from_home_rad": round(final, 4),
             "requested_delta_yaw": round(delta, 4),
             "sub_moves": len(results),
@@ -451,7 +544,11 @@ class Fr3Primitives(FrankaPrimitives):
         if "exception" in results[-1]:
             out["robot_exception"] = results[-1]["exception"]
         if self._dry(*results):
-            out.update(reached=False, dry_run=True, note="dry-run backend: the command was checked and logged, the arm did not move")
+            out.update(
+                reached=False,
+                dry_run=True,
+                note="dry-run backend: the command was checked and logged, the arm did not move",
+            )
         return out
 
     @_tracked("lower_until_contact")
@@ -459,18 +556,25 @@ class Fr3Primitives(FrankaPrimitives):
         self._check_cancelled()
         limit = float(max_descent_m)
         if not 0.0 < limit <= MAX_PROBE_M + 1e-9:
-            raise ValueError(f"max_descent_m must be greater than 0 and at most {MAX_PROBE_M}")
+            raise ValueError(
+                f"max_descent_m must be greater than 0 and at most {MAX_PROBE_M}"
+            )
         result = self.env.lower_until_contact(limit)
         out: dict[str, Any] = {
             "contact": bool(result.get("contact")),
             "stopped_because": result.get("stopped_because"),
             "descended_m": result.get("descended_m"),
-            "final_xyz": _round((result.get("final_tcp_pose") or self.env.tool_xyz())[:3]),
+            "final_xyz": _round(
+                (result.get("final_tcp_pose") or self.env.tool_xyz())[:3]
+            ),
         }
         if "exception" in result:
             out["robot_exception"] = result["exception"]
         if result.get("dry_run"):
-            out.update(dry_run=True, note="dry-run backend: the command was checked and logged, the arm did not move")
+            out.update(
+                dry_run=True,
+                note="dry-run backend: the command was checked and logged, the arm did not move",
+            )
         return out
 
     # ---- gripper
@@ -485,7 +589,11 @@ class Fr3Primitives(FrankaPrimitives):
         if "exception" in result:
             out["robot_exception"] = result["exception"]
         if result.get("dry_run"):
-            out.update(done=False, dry_run=True, note="dry-run backend: the command was checked and logged, the gripper did not move")
+            out.update(
+                done=False,
+                dry_run=True,
+                note="dry-run backend: the command was checked and logged, the gripper did not move",
+            )
         return out
 
     @_tracked("open_gripper")
@@ -497,7 +605,9 @@ class Fr3Primitives(FrankaPrimitives):
         self._check_cancelled()
         width = float(width_m)
         if not (math.isfinite(width) and 0.02 - 1e-9 <= width <= 0.08 + 1e-9):
-            raise ValueError("width_m must be between 0.02 and 0.08 m (the distance between the two fingers)")
+            raise ValueError(
+                "width_m must be between 0.02 and 0.08 m (the distance between the two fingers)"
+            )
         result = self.env.set_gripper_width(width)
         out: dict[str, Any] = {
             "done": bool(result.get("ok")),
@@ -507,7 +617,11 @@ class Fr3Primitives(FrankaPrimitives):
         if "exception" in result:
             out["robot_exception"] = result["exception"]
         if result.get("dry_run"):
-            out.update(done=False, dry_run=True, note="dry-run backend: the command was checked and logged, the gripper did not move")
+            out.update(
+                done=False,
+                dry_run=True,
+                note="dry-run backend: the command was checked and logged, the gripper did not move",
+            )
         return out
 
     # ---- bundled actions (FR3_SKILLS=1): the steps between two looks at the scene, in one call. Only the primitives above.
@@ -524,21 +638,27 @@ class Fr3Primitives(FrankaPrimitives):
         if not math.isfinite(z):
             raise ValueError("grasp_z must be a number")
         if z < 0.010 - 1e-9:
-            raise ValueError("grasp_z must be at least 0.010 m (the fingertip height above the table)")
+            raise ValueError(
+                "grasp_z must be at least 0.010 m (the fingertip height above the table)"
+            )
         start = self.env.tool_xyz()
         if z > float(start[2]) - 0.010:
             raise ValueError(
                 f"grasp_z = {z:.3f} m is not below the tool point (z = {float(start[2]):.3f} m); grasp_here descends from above the object"
             )
         if not self.env.get_robot_state().get("gripper_open"):
-            raise ValueError("the gripper is not open; call open_gripper before grasp_here")
+            raise ValueError(
+                "the gripper is not open; call open_gripper before grasp_here"
+            )
         out: dict[str, Any] = {"grasped": False, "steps": {}}
         down = self._move_to_raw([start[0], start[1], z])
         out["steps"]["descend"] = down
         if not down.get("reached"):
             self._carry_flags(out, down)
             out["stopped_in"] = "descend"
-            out["note"] = "the descent did not reach grasp_z, so the gripper was not closed; the arm stays where it stopped"
+            out["note"] = (
+                "the descent did not reach grasp_z, so the gripper was not closed; the arm stays where it stopped"
+            )
             out["final_xyz"] = _round(self.env.tool_xyz())
             return out
         closed = self._gripper(False)
@@ -547,13 +667,21 @@ class Fr3Primitives(FrankaPrimitives):
         if not closed.get("holding_object"):
             self._carry_flags(out, closed)
             out["steps"]["reopen"] = self._gripper(True)
-            out["steps"]["return_up"] = self._move_to_raw([start[0], start[1], start[2]])
+            out["steps"]["return_up"] = self._move_to_raw(
+                [start[0], start[1], start[2]]
+            )
             out["stopped_in"] = "close"
-            out["note"] = "the fingers closed on nothing; the gripper was opened again and the arm moved back up. Check x, y and grasp_z"
+            out["note"] = (
+                "the fingers closed on nothing; the gripper was opened again and the arm moved back up. Check x, y and grasp_z"
+            )
             out["final_xyz"] = _round(self.env.tool_xyz())
             return out
-        z_max = float((self._limits().get("workspace_tool_m") or {}).get("z", (0.0, 0.38))[1])
-        up = self._move_to_raw([start[0], start[1], min(max(float(start[2]), LIFT_Z_M), z_max)])
+        z_max = float(
+            (self._limits().get("workspace_tool_m") or {}).get("z", (0.0, 0.38))[1]
+        )
+        up = self._move_to_raw(
+            [start[0], start[1], min(max(float(start[2]), LIFT_Z_M), z_max)]
+        )
         out["steps"]["lift"] = up
         held = bool(self.env.get_robot_state().get("holding_object"))
         out["holding_object"] = held
@@ -571,7 +699,9 @@ class Fr3Primitives(FrankaPrimitives):
     def place_here(self, approach_z: float | None = None) -> dict[str, Any]:
         self._check_cancelled()
         if not self.env.get_robot_state().get("holding_object"):
-            raise ValueError("the gripper holds nothing; place_here puts down a held object")
+            raise ValueError(
+                "the gripper holds nothing; place_here puts down a held object"
+            )
         start = self.env.tool_xyz()
         out: dict[str, Any] = {"placed": False, "steps": {}}
         az = PLACE_APPROACH_Z_M if approach_z is None else float(approach_z)
@@ -583,28 +713,38 @@ class Fr3Primitives(FrankaPrimitives):
             if not down.get("reached"):
                 self._carry_flags(out, down)
                 out["stopped_in"] = "approach"
-                out["note"] = ("the approach was stopped before the approach height; the object is still held. If it already rests "
-                               "on the surface (check the images), open_gripper and move up")
+                out["note"] = (
+                    "the approach was stopped before the approach height; the object is still held. If it already rests "
+                    "on the surface (check the images), open_gripper and move up"
+                )
                 out["final_xyz"] = _round(self.env.tool_xyz())
                 return out
         self._check_cancelled()
         result = self.env.lower_until_contact(MAX_PROBE_M)
         contact = bool(result.get("contact"))
-        out["steps"]["lower"] = {"contact": contact, "stopped_because": result.get("stopped_because"), "descended_m": result.get("descended_m")}
+        out["steps"]["lower"] = {
+            "contact": contact,
+            "stopped_because": result.get("stopped_because"),
+            "descended_m": result.get("descended_m"),
+        }
         if result.get("dry_run"):
             out["dry_run"] = True
         if "exception" in result:
             out["robot_exception"] = result["exception"]
         if not contact:
             out["stopped_in"] = "lower"
-            out["note"] = "no surface was felt; the object is still held. Look at the images before deciding"
+            out["note"] = (
+                "no surface was felt; the object is still held. Look at the images before deciding"
+            )
             out["final_xyz"] = _round(self.env.tool_xyz())
             return out
         here = self.env.tool_xyz()
         out["released_at_z"] = round(float(here[2]), 4)
         opened = self._gripper(True)
         out["steps"]["open"] = opened
-        z_max = float((self._limits().get("workspace_tool_m") or {}).get("z", (0.0, 0.38))[1])
+        z_max = float(
+            (self._limits().get("workspace_tool_m") or {}).get("z", (0.0, 0.38))[1]
+        )
         up = self._move_to_raw([here[0], here[1], min(LIFT_Z_M, z_max)])
         out["steps"]["lift"] = up
         out["placed"] = bool(opened.get("done")) and bool(up.get("reached"))
@@ -630,28 +770,42 @@ class Fr3Primitives(FrankaPrimitives):
             rgb = rgb[0]
         meta = self.env.get_camera_meta() or {}
         name = (meta.get("observation_camera_map") or {}).get("main")
-        intrinsics = np.asarray(((meta.get("cameras") or {}).get(name) or {}).get("intrinsic_K"), dtype=float)
+        intrinsics = np.asarray(
+            ((meta.get("cameras") or {}).get(name) or {}).get("intrinsic_K"),
+            dtype=float,
+        )
         if intrinsics.shape != (3, 3):
-            return None, {"found": False, "reason": "the wrist camera reports no intrinsics"}, rgb
+            return (
+                None,
+                {"found": False, "reason": "the wrist camera reports no intrinsics"},
+                rgb,
+            )
         state = self.env.get_robot_state()
         pose = state["raw_base_state"]["tcp_pose"]
         hand_eye = franka_perception.load_calibration_bundle()["wrist"]["matrix"]
-        view, found = vision.look_below(rgb, intrinsics, vision.pose7_to_matrix(pose) @ hand_eye, pose[:3],
-                                        float(state["finger_line_angle_rad"]), top_z)
+        view, found = vision.look_below(
+            rgb,
+            intrinsics,
+            vision.pose7_to_matrix(pose) @ hand_eye,
+            pose[:3],
+            float(state["finger_line_angle_rad"]),
+            top_z,
+        )
         return view, found, rgb
 
-    def _save_look(self, rgb: np.ndarray, view: Any, found: dict[str, Any], gap: float | None) -> None:
+    def _save_look(
+        self, rgb: np.ndarray, view: Any, found: dict[str, Any], gap: float | None
+    ) -> None:
         """Keep what pick_flat saw, for reading a run afterwards: <run>/pick_flat/look_NNN.png. Never fails the action."""
         try:
             from PIL import Image
-
             from robots.fr3 import vision
 
             folder = get_output_dir() / "pick_flat"
             folder.mkdir(parents=True, exist_ok=True)
             picture = np.array(rgb[..., :3], dtype=np.uint8)
             if view is not None:
-                window = picture[view.r0:view.r1, view.c0:view.c1]
+                window = picture[view.r0 : view.r1, view.c0 : view.c1]
                 window[~view.inside] = (0.6 * window[~view.inside]).astype(np.uint8)
                 blob = found.get("_blob")
                 if blob is not None:
@@ -659,11 +813,18 @@ class Fr3Primitives(FrankaPrimitives):
                 if gap:
                     for sign in (-1.0, 1.0):
                         a = view.along * sign
-                        strip = (np.abs(view.across) <= vision.PAD_HALF_WIDTH_M) & (a >= gap / 2 - vision.TIP_INNER_M) & (a <= gap / 2 + vision.TIP_OUTER_M)
-                        window[strip] = (0.4 * window[strip] + np.array([153, 0, 153])).astype(np.uint8)
-                r = int(round(view.ref_px[0])); c = int(round(view.ref_px[1]))
-                picture[max(0, r - 6):r + 7, max(0, c - 1):c + 2] = (255, 0, 0)
-                picture[max(0, r - 1):r + 2, max(0, c - 6):c + 7] = (255, 0, 0)
+                        strip = (
+                            (np.abs(view.across) <= vision.PAD_HALF_WIDTH_M)
+                            & (a >= gap / 2 - vision.TIP_INNER_M)
+                            & (a <= gap / 2 + vision.TIP_OUTER_M)
+                        )
+                        window[strip] = (
+                            0.4 * window[strip] + np.array([153, 0, 153])
+                        ).astype(np.uint8)
+                r = int(round(view.ref_px[0]))
+                c = int(round(view.ref_px[1]))
+                picture[max(0, r - 6) : r + 7, max(0, c - 1) : c + 2] = (255, 0, 0)
+                picture[max(0, r - 1) : r + 2, max(0, c - 6) : c + 7] = (255, 0, 0)
             number = len(list(folder.glob("look_*.png"))) + 1
             Image.fromarray(picture).save(folder / f"look_{number:03d}.png")
         except Exception:  # noqa: BLE001  (a debug picture must never stop the robot's action)
@@ -671,25 +832,32 @@ class Fr3Primitives(FrankaPrimitives):
 
     @staticmethod
     def _describe(found: dict[str, Any]) -> dict[str, Any]:
-        return {"colour": found.get("colour"), "length_m": round(float(found["length_along_m"]), 3),
-                "width_m": round(float(found["width_across_m"]), 3)}
+        return {
+            "colour": found.get("colour"),
+            "length_m": round(float(found["length_along_m"]), 3),
+            "width_m": round(float(found["width_across_m"]), 3),
+        }
 
     def _lift(self, x: float, y: float, z: float) -> dict[str, Any]:
-        """Straight up. Pulling a tight object out of its recess, and the soft fingers springing back, change the vertical force
-        and stop the move as a "contact" although nothing is in the way (seen 2026-11-25: letters D and N stopped two and more
-        times in a row, each time a little higher). The move is sent again, up to FLAT_LIFT_RESENDS times, as long as each
-        attempt gains height."""
+        """Straight up. Pulling a tight object out of its recess and finger pad rebound alter the vertical force estimate
+        and can trigger a contact stop even in free space. The move is re-issued up to FLAT_LIFT_RESENDS times while each
+        attempt continues gaining height."""
         up = self._move_to_raw([x, y, z])
         resends = 0
-        while (not up.get("reached") and up.get("stopped_by_contact") and not up.get("robot_exception") and not up.get("dry_run")
-               and resends < FLAT_LIFT_RESENDS):
+        while (
+            not up.get("reached")
+            and up.get("stopped_by_contact")
+            and not up.get("robot_exception")
+            and not up.get("dry_run")
+            and resends < FLAT_LIFT_RESENDS
+        ):
             self._check_cancelled()
             before = float(self.env.tool_xyz()[2])
             up = self._move_to_raw([x, y, z])
             resends += 1
             up["resent_after_contact"] = resends
             if not up.get("reached") and float(self.env.tool_xyz()[2]) - before < 0.001:
-                break                                    # no height gained: something really is in the way
+                break  # no height gained: something really is in the way
         return up
 
     @_tracked("pick_flat")
@@ -697,21 +865,36 @@ class Fr3Primitives(FrankaPrimitives):
         self._check_cancelled()
         top = float(top_z)
         if not (math.isfinite(top) and 0.004 <= top <= 0.05):
-            raise ValueError("top_z must be the height of the object's top above the table, between 0.004 and 0.05 m")
+            raise ValueError(
+                "top_z must be the height of the object's top above the table, between 0.004 and 0.05 m"
+            )
         state = self.env.get_robot_state()
         if state.get("holding_object"):
-            raise ValueError("the gripper already holds something; put it down before pick_flat")
+            raise ValueError(
+                "the gripper already holds something; put it down before pick_flat"
+            )
         if not state.get("gripper_open"):
-            raise ValueError("the gripper is closed; call open_gripper before pick_flat")
+            raise ValueError(
+                "the gripper is closed; call open_gripper before pick_flat"
+            )
         start = self.env.tool_xyz()
         if not 0.095 <= float(start[2]) <= 0.205:
-            raise ValueError(f"the tool point is at z = {float(start[2]):.3f} m; call pick_flat from above the object, z between 0.10 and 0.20 m")
+            raise ValueError(
+                f"the tool point is at z = {float(start[2]):.3f} m; call pick_flat from above the object, z between 0.10 and 0.20 m"
+            )
         out: dict[str, Any] = {"grasped": False, "steps": {}}
 
-        def stop(where: str, reason: str, what_to_do: str, step: dict[str, Any] | None = None) -> dict[str, Any]:
+        def stop(
+            where: str, reason: str, what_to_do: str, step: dict[str, Any] | None = None
+        ) -> dict[str, Any]:
             if step is not None:
                 self._carry_flags(out, step)
-            out.update(stopped_in=where, reason=reason, what_to_do=what_to_do, final_xyz=_round(self.env.tool_xyz()))
+            out.update(
+                stopped_in=where,
+                reason=reason,
+                what_to_do=what_to_do,
+                final_xyz=_round(self.env.tool_xyz()),
+            )
             return out
 
         # 1. to the height the wrist camera looks from
@@ -719,7 +902,12 @@ class Fr3Primitives(FrankaPrimitives):
             move = self._move_to_raw([start[0], start[1], FLAT_LOOK_Z_M])
             out["steps"]["to_look_height"] = move
             if not move.get("reached"):
-                return stop("to_look_height", "the move to the looking height did not finish", "read the result, look at the images, decide again", move)
+                return stop(
+                    "to_look_height",
+                    "the move to the looking height did not finish",
+                    "read the result, look at the images, decide again",
+                    move,
+                )
 
         # 2. look, centre the fingers on the object, look again
         found: dict[str, Any] = {}
@@ -730,73 +918,142 @@ class Fr3Primitives(FrankaPrimitives):
             view, found, rgb = self._look_below(top)
             if not found.get("found"):
                 self._save_look(rgb, view, found, None)
-                return stop("look", "no object below: " + str(found.get("reason")),
-                            "the object is not below the tool point: measure it again with back_project on the LATEST image_cam and move_to that x, y at z = 0.12")
-            along, across = float(found["offset_along_m"]), float(found["offset_across_m"])
+                return stop(
+                    "look",
+                    "no object below: " + str(found.get("reason")),
+                    "the object is not below the tool point: measure it again with back_project on the LATEST image_cam and move_to that x, y at z = 0.12",
+                )
+            along, across = (
+                float(found["offset_along_m"]),
+                float(found["offset_across_m"]),
+            )
             out["object"] = self._describe(found)
             if attempt == 0:
-                out["object_offset_m"] = {"along_fingers": round(along, 4), "across_fingers": round(across, 4)}
-            if not (0.012 <= found["length_along_m"] <= 0.066 and found["width_across_m"] >= 0.008):
+                out["object_offset_m"] = {
+                    "along_fingers": round(along, 4),
+                    "across_fingers": round(across, 4),
+                }
+            if not (
+                0.012 <= found["length_along_m"] <= 0.066
+                and found["width_across_m"] >= 0.008
+            ):
                 self._save_look(rgb, view, found, None)
-                return stop("look", "the object below is %.3f m long along the finger line and %.3f m wide: not one graspable flat object" % (found["length_along_m"], found["width_across_m"]),
-                            "two objects of one colour may touch, or the finger line is turned the wrong way; look at image_wrist")
-            if attempt == 0 and (abs(along) > FLAT_MAX_OFFSET_ALONG_M or abs(across) > FLAT_MAX_OFFSET_ACROSS_M):
+                return stop(
+                    "look",
+                    "the object below is %.3f m long along the finger line and %.3f m wide: not one graspable flat object"
+                    % (found["length_along_m"], found["width_across_m"]),
+                    "two objects of one colour may touch, or the finger line is turned the wrong way; look at image_wrist",
+                )
+            if attempt == 0 and (
+                abs(along) > FLAT_MAX_OFFSET_ALONG_M
+                or abs(across) > FLAT_MAX_OFFSET_ACROSS_M
+            ):
                 self._save_look(rgb, view, found, None)
                 target = view.offset_to_xy(along, across)
                 out["object_xy"] = _round(target)
-                return stop("look", "the nearest object (%s) is %.3f m from the tool point: too far to be sure it is the wanted one" % (found.get("colour"), math.hypot(along, across)),
-                            "check in image_cam which object is at object_xy; if it is the wanted one, move_to object_xy at z = 0.12 and call pick_flat again; else measure again with back_project")
+                return stop(
+                    "look",
+                    "the nearest object (%s) is %.3f m from the tool point: too far to be sure it is the wanted one"
+                    % (found.get("colour"), math.hypot(along, across)),
+                    "check in image_cam which object is at object_xy; if it is the wanted one, move_to object_xy at z = 0.12 and call pick_flat again; else measure again with back_project",
+                )
             cut = int(found.get("cut_px") or 0) > 0
             shift_along = along if abs(along) > FLAT_ALONG_TOL_M else 0.0
-            shift_across = across if (abs(across) > FLAT_ACROSS_DEADBAND_M and not cut) else 0.0
+            shift_across = (
+                across if (abs(across) > FLAT_ACROSS_DEADBAND_M and not cut) else 0.0
+            )
             if shift_along == 0.0 and shift_across == 0.0:
                 break
             target = view.offset_to_xy(shift_along, shift_across)
             if float(np.linalg.norm(target - start[:2])) > FLAT_MAX_TOTAL_SHIFT_M:
                 self._save_look(rgb, view, found, None)
-                return stop("centre", "centring on the object would move the arm more than %.3f m from where it was called" % FLAT_MAX_TOTAL_SHIFT_M,
-                            "measure the object again with back_project on the LATEST image_cam and move_to that x, y at z = 0.12")
+                return stop(
+                    "centre",
+                    "centring on the object would move the arm more than %.3f m from where it was called"
+                    % FLAT_MAX_TOTAL_SHIFT_M,
+                    "measure the object again with back_project on the LATEST image_cam and move_to that x, y at z = 0.12",
+                )
             if attempt == 2:
                 self._save_look(rgb, view, found, None)
-                return stop("centre", "the fingers could not be centred on the object in two corrections (last offset %.4f m)" % along,
-                            "look at image_wrist; the object may be moving or partly hidden")
+                return stop(
+                    "centre",
+                    "the fingers could not be centred on the object in two corrections (last offset %.4f m)"
+                    % along,
+                    "look at image_wrist; the object may be moving or partly hidden",
+                )
             self._save_look(rgb, view, found, None)
-            move = self._move_to_raw([float(target[0]), float(target[1]), FLAT_LOOK_Z_M])
-            out["steps"][f"centre_{attempt + 1}"] = {"shift_along_m": round(shift_along, 4), "shift_across_m": round(shift_across, 4), "reached": move.get("reached")}
+            move = self._move_to_raw(
+                [float(target[0]), float(target[1]), FLAT_LOOK_Z_M]
+            )
+            out["steps"][f"centre_{attempt + 1}"] = {
+                "shift_along_m": round(shift_along, 4),
+                "shift_across_m": round(shift_across, 4),
+                "reached": move.get("reached"),
+            }
             if not move.get("reached"):
-                return stop("centre", "the centring move did not finish", "read the result, look at the images, decide again", move)
+                return stop(
+                    "centre",
+                    "the centring move did not finish",
+                    "read the result, look at the images, decide again",
+                    move,
+                )
         here = self.env.tool_xyz()
         out["moved_xy_m"] = _round(here[:2] - start[:2])
 
         # 3. the finger gap: each fingertip a few millimetres beyond its end of the object, on free surface
         tried = []
         for clearance in FLAT_CLEARANCES_M:
-            candidate = round(min(0.078, max(0.020, float(found["length_along_m"]) + 2 * clearance)), 3)
+            candidate = round(
+                min(0.078, max(0.020, float(found["length_along_m"]) + 2 * clearance)),
+                3,
+            )
             landing = view.landing(candidate)
-            tried.append({"gap_m": candidate, "occupied": [landing["minus"]["share"], landing["plus"]["share"]]})
+            tried.append(
+                {
+                    "gap_m": candidate,
+                    "occupied": [landing["minus"]["share"], landing["plus"]["share"]],
+                }
+            )
             if landing["free"]:
                 gap = candidate
                 break
         self._save_look(rgb, view, found, gap or tried[0]["gap_m"])
         out["fingertip_check"] = tried
         if gap is None:
-            return stop("finger_gap", "a fingertip would come down on another object, not on free surface",
-                        "turn the finger line (rotate_wrist) so that both ends of the object have free surface beside them, then call pick_flat again")
+            return stop(
+                "finger_gap",
+                "a fingertip would come down on another object, not on free surface",
+                "turn the finger line (rotate_wrist) so that both ends of the object have free surface beside them, then call pick_flat again",
+            )
         gripper = self.env.set_gripper_width(gap)
         out["finger_gap_m"] = gap
         if not gripper.get("ok") or gripper.get("dry_run"):
-            return stop("finger_gap", "the fingers did not reach the gap of %.3f m" % gap, "look at the state; open_gripper and call pick_flat again", gripper)
+            return stop(
+                "finger_gap",
+                "the fingers did not reach the gap of %.3f m" % gap,
+                "look at the state; open_gripper and call pick_flat again",
+                gripper,
+            )
 
         # 4. down: fast to the approach height, then the slow contact probe to the surface
         self._check_cancelled()
         down = self._move_to_raw([here[0], here[1], FLAT_APPROACH_Z_M])
         out["steps"]["descend"] = down
         if not down.get("reached"):
-            return stop("descend", "the descent was stopped before the approach height", "do not push further: move up, look at the images, decide again", down)
+            return stop(
+                "descend",
+                "the descent was stopped before the approach height",
+                "do not push further: move up, look at the images, decide again",
+                down,
+            )
         self._check_cancelled()
         probe = self.env.lower_until_contact(FLAT_APPROACH_Z_M)
         tip_z = float(self.env.tool_xyz()[2])
-        out["steps"]["lower"] = {"contact": bool(probe.get("contact")), "stopped_because": probe.get("stopped_because"), "fingertips_at_z": round(tip_z, 4)}
+        out["steps"]["lower"] = {
+            "contact": bool(probe.get("contact")),
+            "stopped_because": probe.get("stopped_because"),
+            "fingertips_at_z": round(tip_z, 4),
+        }
         out["fingertips_at_z"] = round(tip_z, 4)
         if "exception" in probe or probe.get("dry_run"):
             if "exception" in probe:
@@ -807,8 +1064,13 @@ class Fr3Primitives(FrankaPrimitives):
         if tip_z > top - FLAT_MIN_BELOW_TOP_M:
             up = self._lift(here[0], here[1], FLAT_LOOK_Z_M)
             out["steps"]["back_up"] = up
-            return stop("lower", "a fingertip came down on top of something (fingertips stopped at z = %.4f m, the object's top is at %.3f m); the fingers were NOT closed" % (tip_z, top),
-                        "call pick_flat again: it looks and centres again. After two such stops in a row, look at image_wrist and re-plan", up if not up.get("reached") else None)
+            return stop(
+                "lower",
+                "a fingertip came down on top of something (fingertips stopped at z = %.4f m, the object's top is at %.3f m); the fingers were NOT closed"
+                % (tip_z, top),
+                "call pick_flat again: it looks and centres again. After two such stops in a row, look at image_wrist and re-plan",
+                up if not up.get("reached") else None,
+            )
 
         # 5. close and lift
         self._check_cancelled()
@@ -819,28 +1081,43 @@ class Fr3Primitives(FrankaPrimitives):
             self._carry_flags(out, closed)
             out["steps"]["reopen"] = self._gripper(True)
             out["steps"]["back_up"] = self._lift(here[0], here[1], FLAT_LOOK_Z_M)
-            return stop("close", "the fingers closed on nothing", "call pick_flat again: it looks and centres again")
+            return stop(
+                "close",
+                "the fingers closed on nothing",
+                "call pick_flat again: it looks and centres again",
+            )
         self._check_cancelled()
         up = self._lift(here[0], here[1], LIFT_Z_M)
         out["steps"]["lift"] = up
         held = bool(self.env.get_robot_state().get("holding_object"))
         out["holding_object"] = held
         if not up.get("reached") and held:
-            # Held, but the lift did not reach its height: this is a successful grasp, and it must not read as a failure
-            # (2026-11-25: the small model answered "the lift was stopped" by opening the gripper, three times in a row).
+            # Object is held even though the lift stopped below target height: report a successful grasp with lift_incomplete
+            # so the planner continues upward rather than releasing the grasped piece.
             here_z = float(self.env.tool_xyz()[2])
             out["grasped"] = True
             out["lift_incomplete"] = True
-            out["note"] = ("The object IS held (holding_object true). Only the lift stopped early, at z = %.3f m. Do NOT open the gripper and "
-                           "do NOT call pick_flat again: move_to straight up to z = 0.15 from here, then carry the object to its place." % here_z)
+            out["note"] = (
+                "The object IS held (holding_object true). Only the lift stopped early, at z = %.3f m. Do NOT open the gripper and "
+                "do NOT call pick_flat again: move_to straight up to z = 0.15 from here, then carry the object to its place."
+                % here_z
+            )
             out["final_xyz"] = _round(self.env.tool_xyz())
             return out
         if not up.get("reached"):
-            return stop("lift", "the lift was stopped and the gripper holds nothing", "look at the images before deciding", up)
+            return stop(
+                "lift",
+                "the lift was stopped and the gripper holds nothing",
+                "look at the images before deciding",
+                up,
+            )
         if not held:
             out["steps"]["reopen"] = self._gripper(True)
-            return stop("lift", "the object slipped out of the fingers during the lift",
-                        "it fell back near where it was: measure it again with back_project on the LATEST image_cam, move there and call pick_flat again")
+            return stop(
+                "lift",
+                "the object slipped out of the fingers during the lift",
+                "it fell back near where it was: measure it again with back_project on the LATEST image_cam, move there and call pick_flat again",
+            )
         out["grasped"] = True
         out["final_xyz"] = _round(self.env.tool_xyz())
         return out
@@ -849,38 +1126,62 @@ class Fr3Primitives(FrankaPrimitives):
     def place_flat(self) -> dict[str, Any]:
         self._check_cancelled()
         if not self.env.get_robot_state().get("holding_object"):
-            raise ValueError("the gripper holds nothing; place_flat puts down a held object")
+            raise ValueError(
+                "the gripper holds nothing; place_flat puts down a held object"
+            )
         start = self.env.tool_xyz()
         out: dict[str, Any] = {"placed": False, "steps": {}}
 
-        def stop(where: str, reason: str, step: dict[str, Any] | None = None) -> dict[str, Any]:
+        def stop(
+            where: str, reason: str, step: dict[str, Any] | None = None
+        ) -> dict[str, Any]:
             if step is not None:
                 self._carry_flags(out, step)
-            out.update(stopped_in=where, reason=reason, final_xyz=_round(self.env.tool_xyz()))
+            out.update(
+                stopped_in=where, reason=reason, final_xyz=_round(self.env.tool_xyz())
+            )
             return out
 
         if float(start[2]) > FLAT_APPROACH_Z_M + 0.005:
             down = self._move_to_raw([start[0], start[1], FLAT_APPROACH_Z_M])
             out["steps"]["descend"] = down
             if not down.get("reached"):
-                return stop("descend", "the descent was stopped before the approach height; the object is still held. If it already rests "
-                            "on something (look at the images), decide whether to open_gripper there or to move up", down)
+                return stop(
+                    "descend",
+                    "the descent was stopped before the approach height; the object is still held. If it already rests "
+                    "on something (look at the images), decide whether to open_gripper there or to move up",
+                    down,
+                )
         self._check_cancelled()
         probe = self.env.lower_until_contact(FLAT_APPROACH_Z_M)
         here = self.env.tool_xyz()
         reason = probe.get("stopped_because")
-        out["steps"]["lower"] = {"contact": bool(probe.get("contact")), "stopped_because": reason, "fingertips_at_z": round(float(here[2]), 4)}
+        out["steps"]["lower"] = {
+            "contact": bool(probe.get("contact")),
+            "stopped_because": reason,
+            "fingertips_at_z": round(float(here[2]), 4),
+        }
         if "exception" in probe:
             out["robot_exception"] = probe["exception"]
         if probe.get("dry_run"):
             out["dry_run"] = True
-        if "exception" in probe or probe.get("dry_run") or not (probe.get("contact") or reason == "floor"):
-            return stop("lower", "the surface was not reached; the object is still held")
+        if (
+            "exception" in probe
+            or probe.get("dry_run")
+            or not (probe.get("contact") or reason == "floor")
+        ):
+            return stop(
+                "lower", "the surface was not reached; the object is still held"
+            )
         if float(here[2]) > FLAT_MAX_RELEASE_Z_M:
             up = self._lift(here[0], here[1], LIFT_Z_M)
             out["steps"]["back_up"] = up
-            return stop("lower", "something lies below: the surface was felt at z = %.3f m, higher than the table. The object was NOT let go and is "
-                        "held at z = 0.15 again; choose a free spot" % float(here[2]), up if not up.get("reached") else None)
+            return stop(
+                "lower",
+                "something lies below: the surface was felt at z = %.3f m, higher than the table. The object was NOT let go and is "
+                "held at z = 0.15 again; choose a free spot" % float(here[2]),
+                up if not up.get("reached") else None,
+            )
         out["released_at_z"] = round(float(here[2]), 4)
         opened = self._gripper(True)
         out["steps"]["open"] = opened
@@ -893,4 +1194,3 @@ class Fr3Primitives(FrankaPrimitives):
             out["stopped_in"] = "lift"
         out["final_xyz"] = _round(self.env.tool_xyz())
         return out
-

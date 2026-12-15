@@ -5,11 +5,11 @@
 # It never starts on its own: it checks the services, shows the task and how to lay out the scene, and waits until you type GO.
 # Every episode starts from the same start pose: if the arm is not there, it goes there first (after your GO; path shown before).
 #   --check : preflight only (services, models, task card). Needs no terminal and can never start an episode.
-#   --big   : bigger actions per decision (since 2026-11-24, opt-in): one move_to may be up to 0.60 m long (default 0.30 m), and the
+#   --big   : enable bundled manipulation skills: one move_to may be up to 0.60 m long (default 0.30 m), and the
 #             planner gets two bundled actions: grasp_here (descend, close, lift) and place_here (lower until contact, open, lift).
 #             Same backend, same speed, same limits and contact stops; only what one decision may ask for is larger.
 #   --word W: the word of the spelling task (task 3): 1 to 6 different letters A-Z, default DAI. Ignored by the other tasks.
-#   Task 3 (spelling) always runs with its own actions (since 2026-11-24, v3): pick_flat (look with the wrist camera, centre the
+#   Task 3 (spelling) always runs with its flat-object actions: pick_flat (look with the wrist camera, centre the
 #             fingers on the letter by at most 2 cm, set the finger gap, lower to the board, close, lift) and place_flat; one move_to
 #             up to 0.60 m; limits 30 min / 150 decisions (FR3_TIMEOUT_S / FR3_MAX_TURNS override them). --big is ignored for it.
 #   mode    : ecc = A3B on the Thor + GPT-6 check-ins (default)   |   qwen = A3B alone   |   gpt = GPT-6 alone
@@ -79,8 +79,6 @@ if [ "$MODE" != gpt ]; then
     esac
   else echo "small model: NOT ready on 127.0.0.1:18800  (bash $R/services.sh status)"; READY=0; fi
 fi
-# The Thor's GPU is shared with other tests of ours: while the file GPU_BUSY exists the small model is in use (or stopped) for one of them.
-if [ "$MODE" != gpt ] && [ -f "$R/GPU_BUSY" ]; then echo "小模型现在不能用于真机: $(head -1 "$R/GPU_BUSY")"; READY=0; fi
 if [ "$MODE" != qwen ]; then
   r=$(bash "$R/check_relay.sh" 2>&1 | tail -1)
   case "$r" in

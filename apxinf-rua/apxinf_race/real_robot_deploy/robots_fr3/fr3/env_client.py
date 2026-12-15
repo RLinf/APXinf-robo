@@ -6,7 +6,6 @@ import math
 from typing import Any
 
 import numpy as np
-
 from robots.franka.env_client import FrankaEnvClient
 
 
@@ -66,7 +65,9 @@ class Fr3EnvClient(FrankaEnvClient):
 
     def set_gripper_width(self, width_m: float) -> dict[str, Any]:
         """Fingers to a given distance without grasping (backend command env.set_gripper_width)."""
-        return self._client.call("env.set_gripper_width", kwargs={"width_m": float(width_m)}, timeout_s=30.0)
+        return self._client.call(
+            "env.set_gripper_width", kwargs={"width_m": float(width_m)}, timeout_s=30.0
+        )
 
     def lower_until_contact(self, max_descent_m: float) -> dict[str, Any]:
         return self._client.call(
