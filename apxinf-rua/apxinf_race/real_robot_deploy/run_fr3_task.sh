@@ -8,14 +8,14 @@
 #   - FR3 RPC backend listening on 127.0.0.1:18910 (or FR3_ENV_ENDPOINT)
 #   - Edge VLM proxy listening on 127.0.0.1:18800 (or LOCAL_VLM_BASE_URL) when mode != gpt
 #   - secrets/relay.env (copied from secrets/relay.env.example) when mode != qwen
-#   - RPENT_ROOT pointing to your RPent checkout (or ./code_a3b symlink)
+#   - RPENT_ROOT pointing to your RPent checkout
 set -uo pipefail
 set +xv
 
 R=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 MODE=${1:?mode}; TASK=${2:?task id}; OUT=${3:?output dir}; PLAN=${4:-0}; K=${5:-6}; N=${6:-4}
 
-CODE=${RPENT_ROOT:-$R/code_a3b}
+CODE=${RPENT_ROOT:-$R/../../../../RPent}
 if [ ! -d "$CODE/rpent" ]; then
   echo "run_fr3_task: RPent checkout not found at $CODE (set RPENT_ROOT=/path/to/RPent)" >&2
   exit 98

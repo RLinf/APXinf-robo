@@ -11,11 +11,12 @@ Used by the planner tool ``pick_flat``. Everything here is read-only arithmetic 
   4. along the line on which the fingers close, the MIDDLE between the blob's two ends is what the fingertips must straddle;
      across that line its centre of area is where the finger pads find material.
 
-Calibration note (measured 2026-11-24 on the recordings of run live_t3_ecc_20261124_191243): the wrist camera's hand-eye
-calibration places objects about 11 mm too far from the camera (11 to 12 mm against the fixed camera in 9 simultaneous views
-of three letters; the fixed camera agreed with the arm's own fingertip positions within 3 mm there). The camera sits beside
-the finger line, so this error lies ACROSS the finger line; ALONG the finger line the two cameras agree within 2 mm.
-``AWAY_BIAS_M`` removes it: all results are relative to the true tool axis.
+Calibration note: the wrist camera's hand-eye calibration places objects about
+11 mm too far from the camera relative to the fixed camera and fingertip touch
+measurements. The camera sits beside the finger line, so this systematic offset
+lies ACROSS the finger line; ALONG the finger line the two cameras agree within
+2 mm. ``AWAY_BIAS_M`` compensates for it so all results are relative to the true
+tool axis.
 
 Along the finger line a smaller error remains: the same letter, seen from z = 0.12 m and then from z = 0.04 m while the arm
 went straight down, read 0.3 to 0.9 mm (mean 0.6 mm, six descents) further along the hand's -y axis from the lower height. So
@@ -30,8 +31,8 @@ from typing import Any
 import numpy as np
 from scipy import ndimage as ndi
 
-#: Pixels count as coloured from this saturation (0..1) and brightness (0..1) on. Measured 2026-11-24 with the wrist camera: the
-#: palest letters (pink) have saturation 0.35 to 0.39, bare wood 0.11, the white table 0.08.
+#: Minimum HSV saturation (0..1) and value (0..1) for painted objects under wrist lighting
+#: (palest pink letters sit around 0.35-0.39 saturation, bare wood ~0.11, white table ~0.08).
 MIN_SATURATION = 0.27
 MIN_VALUE = 0.20
 #: Grey tape (the board is taped to the table) looks bluish to the camera: hue 180 to 194, saturation up to 0.28 in its shaded
@@ -58,8 +59,17 @@ TIP_OUTER_M = 0.003
 #: A fingertip's landing strip counts as occupied when more than this share of it is coloured.
 MAX_OCCUPIED_SHARE = 0.10
 
-_COLOUR_NAMES = ((15, "red"), (40, "orange"), (68, "yellow"), (160, "green"), (200, "light blue"), (255, "blue"), (290, "purple"),
-                 (345, "pink"), (361, "red"))
+_COLOUR_NAMES = (
+    (15, "red"),
+    (40, "orange"),
+    (68, "yellow"),
+    (160, "green"),
+    (200, "light blue"),
+    (255, "blue"),
+    (290, "purple"),
+    (345, "pink"),
+    (361, "red"),
+)
 
 
 def rgb_to_hsv(rgb: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
@@ -70,7 +80,14 @@ def rgb_to_hsv(rgb: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     d = mx - mn
     safe = np.maximum(d, 1e-6)
     r, g, b = a[..., 0], a[..., 1], a[..., 2]
-    h = np.where(mx == r, ((g - b) / safe) % 6.0, np.where(mx == g, (b - r) / safe + 2.0, (r - g) / safe + 4.0)) * 60.0
+    h = (
+        np.where(
+            mx == r,
+            ((g - b) / safe) % 6.0,
+            np.where(mx == g, (b - r) / safe + 2.0, (r - g) / safe + 4.0),
+        )
+        * 60.0
+    )
     h = np.where(d > 1e-6, h, 0.0)
     s = np.where(mx > 1e-6, d / np.maximum(mx, 1e-6), 0.0)
     return h, s, mx
@@ -95,9 +112,13 @@ def quat_xyzw_to_matrix(q) -> np.ndarray:
     x, y, z, w = (float(v) for v in q)
     n = math.sqrt(x * x + y * y + z * z + w * w)
     x, y, z, w = x / n, y / n, z / n, w / n
-    return np.array([[1 - 2 * (y * y + z * z), 2 * (x * y - z * w), 2 * (x * z + y * w)],
-                     [2 * (x * y + z * w), 1 - 2 * (x * x + z * z), 2 * (y * z - x * w)],
-                     [2 * (x * z - y * w), 2 * (y * z + x * w), 1 - 2 * (x * x + y * y)]])
+    return np.array(
+        [
+            [1 - 2 * (y * y + z * z), 2 * (x * y - z * w), 2 * (x * z + y * w)],
+            [2 * (x * y + z * w), 1 - 2 * (x * x + z * z), 2 * (y * z - x * w)],
+            [2 * (x * z - y * w), 2 * (y * z + x * w), 1 - 2 * (x * x + y * y)],
+        ]
+    )
 
 
 def pose7_to_matrix(pose) -> np.ndarray:
@@ -116,8 +137,17 @@ def _hue_diff(h: np.ndarray, h0: float) -> np.ndarray:
 class View:
     """One wrist picture laid onto the plane of the object's top face, in coordinates relative to the true tool axis."""
 
-    def __init__(self, rgb: np.ndarray, k_matrix: np.ndarray, t_base_camera: np.ndarray, tool_xyz, finger_angle_rad: float,
-                 top_z: float, away_bias_m: float = AWAY_BIAS_M, along_lean_rad: float = ALONG_LEAN_RAD) -> None:
+    def __init__(
+        self,
+        rgb: np.ndarray,
+        k_matrix: np.ndarray,
+        t_base_camera: np.ndarray,
+        tool_xyz,
+        finger_angle_rad: float,
+        top_z: float,
+        away_bias_m: float = AWAY_BIAS_M,
+        along_lean_rad: float = ALONG_LEAN_RAD,
+    ) -> None:
         rgb = np.asarray(rgb)
         if rgb.ndim != 3 or rgb.shape[2] < 3:
             raise ValueError("the wrist picture is not a colour image")
@@ -128,9 +158,13 @@ class View:
         r_cam, c_cam = t[:3, :3], t[:3, 3]
         if c_cam[2] - top_z < 0.05:
             raise ValueError("the wrist camera is too low to see the object")
-        self.f = np.array([math.cos(finger_angle_rad), math.sin(finger_angle_rad)])     # along the finger line
-        self.g = np.array([-self.f[1], self.f[0]])                                      # across it
-        s_far = 1.0 if float(self.g @ (self.tool[:2] - c_cam[:2])) >= 0 else -1.0       # sign of 'across' that points away from the camera
+        self.f = np.array(
+            [math.cos(finger_angle_rad), math.sin(finger_angle_rad)]
+        )  # along the finger line
+        self.g = np.array([-self.f[1], self.f[0]])  # across it
+        s_far = (
+            1.0 if float(self.g @ (self.tool[:2] - c_cam[:2])) >= 0 else -1.0
+        )  # sign of 'across' that points away from the camera
         self.s_far = s_far
         # where an object that lies exactly on the tool axis is SEEN: the calibration puts it away_bias_m too far from the camera,
         # across the finger line (the camera sits beside the finger line); the along coordinate is left as measured
@@ -138,7 +172,9 @@ class View:
         # ... and, along the finger line, lean * height towards the hand's +y axis. The hand's x axis points from the tool axis to
         # the camera (horizontally), its z axis down, so its y axis is (b, -a) for an x axis (a, b).
         x_hand = -s_far * self.g
-        self.ref = self.ref + along_lean_rad * max(0.0, float(self.tool[2]) - top_z) * np.array([x_hand[1], -x_hand[0]])
+        self.ref = self.ref + along_lean_rad * max(
+            0.0, float(self.tool[2]) - top_z
+        ) * np.array([x_hand[1], -x_hand[0]])
         # the window: corners on the plane -> pixels
         corners = []
         for a in (-WINDOW_ALONG_M, WINDOW_ALONG_M):
@@ -146,31 +182,66 @@ class View:
                 p = np.array([*(self.ref + a * self.f + b * self.g), top_z])
                 q = r_cam.T @ (p - c_cam)
                 if q[2] <= 0.02:
-                    raise ValueError("the point below the gripper is behind the wrist camera")
+                    raise ValueError(
+                        "the point below the gripper is behind the wrist camera"
+                    )
                 uvw = k @ q
                 corners.append((uvw[0] / uvw[2], uvw[1] / uvw[2]))
         us, vs = zip(*corners)
         q = r_cam.T @ (np.array([*self.ref, top_z]) - c_cam)
         uvw = k @ q
-        self.ref_px = (float(uvw[1] / uvw[2]), float(uvw[0] / uvw[2]))                  # (row, col) of the tool axis on the plane
-        self.c0, self.c1 = max(0, int(math.floor(min(us)))), min(self.width, int(math.ceil(max(us))) + 1)
-        self.r0, self.r1 = max(0, int(math.floor(min(vs)))), min(self.height, int(math.ceil(max(vs))) + 1)
-        if self.r1 - self.r0 < 20 or self.c1 - self.c0 < 20 or not (self.r0 <= self.ref_px[0] < self.r1 and self.c0 <= self.ref_px[1] < self.c1):
-            raise ValueError("the point below the gripper is outside the wrist picture at this height")
-        win = ndi.uniform_filter(rgb[self.r0:self.r1, self.c0:self.c1, :3].astype(np.float32), size=(3, 3, 1))
+        self.ref_px = (
+            float(uvw[1] / uvw[2]),
+            float(uvw[0] / uvw[2]),
+        )  # (row, col) of the tool axis on the plane
+        self.c0, self.c1 = (
+            max(0, int(math.floor(min(us)))),
+            min(self.width, int(math.ceil(max(us))) + 1),
+        )
+        self.r0, self.r1 = (
+            max(0, int(math.floor(min(vs)))),
+            min(self.height, int(math.ceil(max(vs))) + 1),
+        )
+        if (
+            self.r1 - self.r0 < 20
+            or self.c1 - self.c0 < 20
+            or not (
+                self.r0 <= self.ref_px[0] < self.r1
+                and self.c0 <= self.ref_px[1] < self.c1
+            )
+        ):
+            raise ValueError(
+                "the point below the gripper is outside the wrist picture at this height"
+            )
+        win = ndi.uniform_filter(
+            rgb[self.r0 : self.r1, self.c0 : self.c1, :3].astype(np.float32),
+            size=(3, 3, 1),
+        )
         self.hue, self.sat, self.val = rgb_to_hsv(win)
         bluish = (self.hue >= BLUISH_HUE_DEG[0]) & (self.hue <= BLUISH_HUE_DEG[1])
-        coloured = (self.sat >= np.where(bluish, MIN_SATURATION_BLUISH, MIN_SATURATION)) & (self.val >= MIN_VALUE)
+        coloured = (
+            self.sat >= np.where(bluish, MIN_SATURATION_BLUISH, MIN_SATURATION)
+        ) & (self.val >= MIN_VALUE)
         self.coloured = ndi.binary_opening(coloured, structure=np.ones((3, 3), bool))
-        rows, cols = np.mgrid[self.r0:self.r1, self.c0:self.c1]
-        pix = np.stack([cols.ravel(), rows.ravel(), np.ones(rows.size)], 0).astype(np.float64)
+        rows, cols = np.mgrid[self.r0 : self.r1, self.c0 : self.c1]
+        pix = np.stack([cols.ravel(), rows.ravel(), np.ones(rows.size)], 0).astype(
+            np.float64
+        )
         rays = r_cam @ (np.linalg.inv(k) @ pix)
         scale = (top_z - c_cam[2]) / rays[2]
         rel = (c_cam[:2, None] + rays[:2] * scale) - self.ref[:, None]
         shape = rows.shape
-        self.along = (self.f @ rel).reshape(shape)                                      # metres from the tool axis, along the finger line
-        self.across = (self.g @ rel).reshape(shape)                                     # metres from the tool axis, across the finger line
-        inside = (np.abs(self.along) <= WINDOW_ALONG_M) & (self.across * s_far <= WINDOW_FAR_M) & (self.across * s_far >= -WINDOW_NEAR_M)
+        self.along = (self.f @ rel).reshape(
+            shape
+        )  # metres from the tool axis, along the finger line
+        self.across = (self.g @ rel).reshape(
+            shape
+        )  # metres from the tool axis, across the finger line
+        inside = (
+            (np.abs(self.along) <= WINDOW_ALONG_M)
+            & (self.across * s_far <= WINDOW_FAR_M)
+            & (self.across * s_far >= -WINDOW_NEAR_M)
+        )
         self.inside = inside
         self.coloured &= inside
 
@@ -181,30 +252,46 @@ class View:
         Several blobs can lie at the axis: a letter and, inside its hole, the print on the board below it (another shade). The
         blob whose outline ENCLOSES the axis wins, the larger one first; when none encloses it, the nearest blob."""
         if not self.coloured.any():
-            return {"found": False, "reason": "no coloured object in view below the gripper"}
+            return {
+                "found": False,
+                "reason": "no coloured object in view below the gripper",
+            }
         rr, cc = np.nonzero(self.coloured)
         dist = np.hypot(self.along[rr, cc], self.across[rr, cc])
         order = np.argsort(dist)
         tried = np.zeros(self.coloured.shape, bool)
         ri = np.arange(self.coloured.shape[0])[:, None]
         ci = np.arange(self.coloured.shape[1])[None, :]
-        ar = int(np.clip(round(self.ref_px[0]) - self.r0, 0, self.coloured.shape[0] - 1))
-        ac = int(np.clip(round(self.ref_px[1]) - self.c0, 0, self.coloured.shape[1] - 1))
+        ar = int(
+            np.clip(round(self.ref_px[0]) - self.r0, 0, self.coloured.shape[0] - 1)
+        )
+        ac = int(
+            np.clip(round(self.ref_px[1]) - self.c0, 0, self.coloured.shape[1] - 1)
+        )
         candidates = []
-        for index in order[: 9000 : 30]:                       # seeds going outward from the tool axis
+        for index in order[:9000:30]:  # seeds going outward from the tool axis
             if dist[index] > max_seed_m or len(candidates) >= 6:
                 break
             if candidates and dist[index] > candidates[0][4] + 0.012:
-                break                                           # blobs that start more than 12 mm beyond the nearest one are other objects
+                break  # blobs that start more than 12 mm beyond the nearest one are other objects
             sr, sc = int(rr[index]), int(cc[index])
             if tried[sr, sc]:
                 continue
             near = (np.abs(ri - sr) <= 5) & (np.abs(ci - sc) <= 5) & self.coloured
             ang = np.radians(self.hue[near])
-            h0 = float(np.degrees(np.arctan2(np.sin(ang).mean(), np.cos(ang).mean())) % 360.0)
+            h0 = float(
+                np.degrees(np.arctan2(np.sin(ang).mean(), np.cos(ang).mean())) % 360.0
+            )
             s0 = float(np.median(self.sat[near]))
-            same = self.coloured & (_hue_diff(self.hue, h0) <= HUE_TOLERANCE_DEG) & (np.abs(self.sat - s0) <= SATURATION_TOLERANCE)
-            same = ndi.binary_closing(same, structure=np.ones((3, 3), bool)) & self.coloured
+            same = (
+                self.coloured
+                & (_hue_diff(self.hue, h0) <= HUE_TOLERANCE_DEG)
+                & (np.abs(self.sat - s0) <= SATURATION_TOLERANCE)
+            )
+            same = (
+                ndi.binary_closing(same, structure=np.ones((3, 3), bool))
+                & self.coloured
+            )
             labels, _ = ndi.label(same)
             label = labels[sr, sc]
             if label == 0:
@@ -215,12 +302,24 @@ class View:
             if int(blob.sum()) < MIN_BLOB_PX:
                 continue
             filled = ndi.binary_fill_holes(blob)
-            encloses = bool(filled[max(0, ar - 3):ar + 4, max(0, ac - 3):ac + 4].any())
-            candidates.append((filled, h0, s0, encloses, float(dist[index]), int(filled.sum())))
+            encloses = bool(
+                filled[max(0, ar - 3) : ar + 4, max(0, ac - 3) : ac + 4].any()
+            )
+            candidates.append(
+                (filled, h0, s0, encloses, float(dist[index]), int(filled.sum()))
+            )
         if not candidates:
-            return {"found": False, "reason": "no coloured object within %.0f mm of the point below the gripper" % (1000 * max_seed_m)}
+            return {
+                "found": False,
+                "reason": "no coloured object within %.0f mm of the point below the gripper"
+                % (1000 * max_seed_m),
+            }
         enclosing = [c for c in candidates if c[3]]
-        filled, h0, s0, encloses, seed_m, area = max(enclosing, key=lambda c: c[5]) if enclosing else min(candidates, key=lambda c: c[4])
+        filled, h0, s0, encloses, seed_m, area = (
+            max(enclosing, key=lambda c: c[5])
+            if enclosing
+            else min(candidates, key=lambda c: c[4])
+        )
         br, bc = np.nonzero(filled)
         along, across = self.along[br, bc], self.across[br, bc]
         a_lo, a_hi = np.percentile(along, [0.7, 99.3])
@@ -229,7 +328,9 @@ class View:
         # A band of three pixels: cleaning the mask removes a blob's outermost pixels at the border of the picture.
         edge = np.zeros(filled.shape, bool)
         edge[:3, :] = edge[-3:, :] = edge[:, :3] = edge[:, -3:] = True
-        edge |= ~ndi.binary_erosion(self.inside, structure=np.ones((5, 5), bool), border_value=1)
+        edge |= ~ndi.binary_erosion(
+            self.inside, structure=np.ones((5, 5), bool), border_value=1
+        )
         return {
             "found": True,
             "offset_along_m": float(0.5 * (a_lo + a_hi)),
@@ -251,7 +352,9 @@ class View:
         return self.tool[:2] + along_m * self.f + across_m * self.g
 
     # ---- where the fingertips would come down
-    def landing(self, gap_m: float, shift_along_m: float = 0.0, shift_across_m: float = 0.0) -> dict[str, Any]:
+    def landing(
+        self, gap_m: float, shift_along_m: float = 0.0, shift_across_m: float = 0.0
+    ) -> dict[str, Any]:
         """How much of each fingertip's landing strip is coloured (= occupied by an object), for fingers gap_m apart and the
         tool axis moved by the given shifts. Strip: across the pad width, from just inside to just outside the fingertip."""
         out: dict[str, Any] = {"gap_m": round(float(gap_m), 4)}
@@ -259,7 +362,12 @@ class View:
         across_ok = np.abs(self.across - shift_across_m) <= PAD_HALF_WIDTH_M
         for name, sign in (("minus", -1.0), ("plus", 1.0)):
             a = (self.along - shift_along_m) * sign
-            strip = across_ok & (a >= gap_m / 2 - TIP_INNER_M) & (a <= gap_m / 2 + TIP_OUTER_M) & self.inside
+            strip = (
+                across_ok
+                & (a >= gap_m / 2 - TIP_INNER_M)
+                & (a <= gap_m / 2 + TIP_OUTER_M)
+                & self.inside
+            )
             n = int(strip.sum())
             share = float((self.coloured & strip).sum()) / n if n else 1.0
             out[name] = {"share": round(share, 3), "pixels": n}
@@ -269,11 +377,20 @@ class View:
         return out
 
 
-def look_below(rgb, k_matrix, t_base_camera, tool_xyz, finger_angle_rad: float, top_z: float,
-               away_bias_m: float = AWAY_BIAS_M) -> tuple[View | None, dict[str, Any]]:
+def look_below(
+    rgb,
+    k_matrix,
+    t_base_camera,
+    tool_xyz,
+    finger_angle_rad: float,
+    top_z: float,
+    away_bias_m: float = AWAY_BIAS_M,
+) -> tuple[View | None, dict[str, Any]]:
     """View + object in one call; never raises: problems come back as {"found": False, "reason": ...}."""
     try:
-        view = View(rgb, k_matrix, t_base_camera, tool_xyz, finger_angle_rad, top_z, away_bias_m)
+        view = View(
+            rgb, k_matrix, t_base_camera, tool_xyz, finger_angle_rad, top_z, away_bias_m
+        )
     except ValueError as exc:
         return None, {"found": False, "reason": str(exc)}
     return view, view.find_object()

@@ -13,11 +13,13 @@ from pathlib import Path
 from typing import Any
 
 import yaml
-
 from robots.fr3 import prompts
 from robots.fr3 import tools as fr3_tools
 from robots.fr3.tasks import FR3_TASKS, SCENE_NOTES, get_fr3_task
-from robots.franka.runtime_config import set_robot_config_path, validate_calibration_sources
+from robots.franka.runtime_config import (
+    set_robot_config_path,
+    validate_calibration_sources,
+)
 from rpent.dashboard.events import DashboardEventSink
 from rpent.dashboard.spec import DashboardSpec
 from rpent.memory import MemoryManager
@@ -32,12 +34,25 @@ FR3_DASHBOARD_SPEC: DashboardSpec = {
     "task": {
         "command": "/rpent-task",
         "usage": "/rpent-task <task_id>",
-        "fields": ({"name": "task_id", "kind": "integer", "minimum": 0, "suggestions": tuple(sorted(FR3_TASKS))[:4]},),
+        "fields": (
+            {
+                "name": "task_id",
+                "kind": "integer",
+                "minimum": 0,
+                "suggestions": tuple(sorted(FR3_TASKS))[:4],
+            },
+        ),
         "display": "FR3 task {task_id}",
         "output_slug": "fr3_t{task_id}",
     },
     "runtime_components": ({"name": "env", "label": "FR3", "scope": "unique"},),
-    "primitives": ("move_to", "rotate_wrist", "lower_until_contact", "open_gripper", "close_gripper"),
+    "primitives": (
+        "move_to",
+        "rotate_wrist",
+        "lower_until_contact",
+        "open_gripper",
+        "close_gripper",
+    ),
 }
 
 
@@ -55,16 +70,28 @@ def get_robot_spec() -> RobotSpec:
     )
 
 
-def get_toolkit(*, runtime_kwargs: dict[str, Any], dashboard_events: DashboardEventSink, config: RunConfig):
+def get_toolkit(
+    *,
+    runtime_kwargs: dict[str, Any],
+    dashboard_events: DashboardEventSink,
+    config: RunConfig,
+):
     """Return the FR3 toolkit."""
     from robots.fr3.toolkit import Fr3Toolkit
 
     memory = MemoryManager(root=config.prompt_vars["memory_dir"])
-    return Fr3Toolkit(runtime_kwargs=runtime_kwargs, dashboard_events=dashboard_events, memory=memory)
+    return Fr3Toolkit(
+        runtime_kwargs=runtime_kwargs, dashboard_events=dashboard_events, memory=memory
+    )
 
 
 def _add_cli_args(parser: argparse.ArgumentParser, use_dashboard: bool) -> None:
-    parser.add_argument("--task-id", type=int, default=None if use_dashboard else 0, choices=sorted(FR3_TASKS))
+    parser.add_argument(
+        "--task-id",
+        type=int,
+        default=None if use_dashboard else 0,
+        choices=sorted(FR3_TASKS),
+    )
     parser.add_argument("--env-endpoint", default=None)
     parser.add_argument("--robot-config", default=None)
 
@@ -78,10 +105,14 @@ def _backend_limits(endpoint: str) -> dict[str, Any]:
     try:
         meta = make_rpc_client(endpoint).call("env.get_env_meta", timeout_s=10.0)
     except Exception as exc:
-        raise ValueError(f"the FR3 backend does not answer at {endpoint}: {exc}") from exc
+        raise ValueError(
+            f"the FR3 backend does not answer at {endpoint}: {exc}"
+        ) from exc
     limits = (meta or {}).get("limits") or {}
     if "workspace_tool_m" not in limits:
-        raise ValueError(f"the backend at {endpoint} reports no workspace limits; is it fr3_env_server.py?")
+        raise ValueError(
+            f"the backend at {endpoint} reports no workspace limits; is it fr3_env_server.py?"
+        )
     return limits
 
 
@@ -110,8 +141,13 @@ def _resolve_robot_config_path(raw_path: str | Path | None) -> str | Path | None
     if not changed:
         return cfg_path
     data = dict(data)
-    data["perception"] = {**(data.get("perception") or {}), "calibration": resolved_calib}
-    tmp = tempfile.NamedTemporaryFile(mode="w", prefix="fr3_cfg_", suffix=".yaml", delete=False)
+    data["perception"] = {
+        **(data.get("perception") or {}),
+        "calibration": resolved_calib,
+    }
+    tmp = tempfile.NamedTemporaryFile(
+        mode="w", prefix="fr3_cfg_", suffix=".yaml", delete=False
+    )
     yaml.safe_dump(data, tmp)
     tmp.close()
     return tmp.name
@@ -124,14 +160,25 @@ def _parse_config(args: argparse.Namespace) -> RunConfig:
     if args.task_id is None:
         raise ValueError("--task-id is required")
     if not args.env_endpoint:
-        raise ValueError("--env-endpoint is required: the FR3 backend is started separately (services.sh)")
+        raise ValueError(
+            "--env-endpoint is required: the FR3 backend is started separately (services.sh)"
+        )
     task = get_fr3_task(args.task_id)
     limits = _backend_limits(args.env_endpoint)
     box = limits["workspace_tool_m"]
     yaw_lo, yaw_hi = limits.get("yaw_range_rad") or (-1.7, 1.7)
     timestamp = datetime.now().strftime("%Y%m%d-%H:%M:%S")
-    output_dir = Path(args.output_dir or get_repo_root() / "logs" / f"{timestamp}_fr3_t{args.task_id}")
-    memory_dir = Path(getattr(args, "memory_dir", None) or Path(__file__).resolve().parents[2] / "memory_fr3").expanduser().resolve()
+    output_dir = Path(
+        args.output_dir or get_repo_root() / "logs" / f"{timestamp}_fr3_t{args.task_id}"
+    )
+    memory_dir = (
+        Path(
+            getattr(args, "memory_dir", None)
+            or Path(__file__).resolve().parents[2] / "memory_fr3"
+        )
+        .expanduser()
+        .resolve()
+    )
     if not (memory_dir / "MEMORY.md").is_file():
         raise ValueError(f"no MEMORY.md in the memory folder {memory_dir}")
     return RunConfig(
@@ -145,11 +192,15 @@ def _parse_config(args: argparse.Namespace) -> RunConfig:
             "objects": "\n".join(f"- {item}" for item in task.objects),
             "scene_notes": "\n".join(f"- {item}" for item in SCENE_NOTES),
             "memory_dir": str(memory_dir),
-            "x_min": box["x"][0], "x_max": box["x"][1],
-            "y_min": box["y"][0], "y_max": box["y"][1],
-            "z_min": box["z"][0], "z_max": box["z"][1],
+            "x_min": box["x"][0],
+            "x_max": box["x"][1],
+            "y_min": box["y"][0],
+            "y_max": box["y"][1],
+            "z_min": box["z"][0],
+            "z_max": box["z"][1],
             "max_move_to_m": fr3_tools.MAX_MOVE_TO_M,
-            "yaw_min": yaw_lo, "yaw_max": yaw_hi,
+            "yaw_min": yaw_lo,
+            "yaw_max": yaw_hi,
         },
         task_desc={"task_id": args.task_id, "task_name": task.name},
     )
@@ -166,12 +217,25 @@ def _init_runtime(
 
     del output_dir
     if components is not None and components - {"env"}:
-        raise ValueError(f"unknown FR3 runtime components: {sorted(components - {'env'})}")
+        raise ValueError(
+            f"unknown FR3 runtime components: {sorted(components - {'env'})}"
+        )
     owned: dict[str, ProcessDaemon] = {}
-    daemon, rpc = try_spawn_server(owned, dashboard_events, "env", lambda: (None, make_rpc_client(args.env_endpoint)))
+    daemon, rpc = try_spawn_server(
+        owned,
+        dashboard_events,
+        "env",
+        lambda: (None, make_rpc_client(args.env_endpoint)),
+    )
 
     def connect(client) -> dict[str, Any]:
-        return {"env": Fr3EnvClient(client), "task_description": get_fr3_task(args.task_id).instruction, "model": None}
+        return {
+            "env": Fr3EnvClient(client),
+            "task_description": get_fr3_task(args.task_id).instruction,
+            "model": None,
+        }
 
-    runtime_kwargs = try_wait_server(owned, dashboard_events, "env", rpc, daemon, 60.0, post_fn=partial(connect, rpc))
+    runtime_kwargs = try_wait_server(
+        owned, dashboard_events, "env", rpc, daemon, 60.0, post_fn=partial(connect, rpc)
+    )
     return list(owned.values()), dict(runtime_kwargs)

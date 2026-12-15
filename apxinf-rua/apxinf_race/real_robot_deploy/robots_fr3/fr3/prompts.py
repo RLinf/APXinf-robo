@@ -127,7 +127,11 @@ def step_texts() -> dict[str, str]:
     if fr3_tools.SKILLS:
         return {"grasp_tail": GRASP_TAIL_SKILL, "place_step": PLACE_SKILL}
     chain = fr3_tools.ACTIONS_PER_REPLY > 1
-    return {"grasp_tail": GRASP_TAIL_CHAIN if chain else GRASP_TAIL_ONE, "place_step": PLACE_CHAIN if chain else PLACE_ONE}
+    return {
+        "grasp_tail": GRASP_TAIL_CHAIN if chain else GRASP_TAIL_ONE,
+        "place_step": PLACE_CHAIN if chain else PLACE_ONE,
+    }
+
 
 TASK = """- task_name: {{task_name}}
 - instruction: {{instruction}}
@@ -139,10 +143,17 @@ state. Then plan and carry out the task."""
 
 def system_prompt(variables: Mapping[str, object] | None = None) -> PromptNode:
     """Assemble the FR3 system prompt."""
-    chain_rule = RULE_ACTION_CHAIN.replace("{{actions_per_reply}}", str(fr3_tools.ACTIONS_PER_REPLY))
+    chain_rule = RULE_ACTION_CHAIN.replace(
+        "{{actions_per_reply}}", str(fr3_tools.ACTIONS_PER_REPLY)
+    )
     rules = RULES if fr3_tools.ACTIONS_PER_REPLY <= 1 else (chain_rule, *RULES[1:])
     pieces = step_texts()
-    workflow = tuple(step.replace("{{grasp_tail}}", pieces["grasp_tail"]).replace("{{place_step}}", pieces["place_step"]) for step in WORKFLOW)
+    workflow = tuple(
+        step.replace("{{grasp_tail}}", pieces["grasp_tail"]).replace(
+            "{{place_step}}", pieces["place_step"]
+        )
+        for step in WORKFLOW
+    )
     if fr3_tools.FLAT:
         workflow = (*workflow[:2], GRASP_FLAT, PLACE_FLAT, *workflow[4:])
     return {
