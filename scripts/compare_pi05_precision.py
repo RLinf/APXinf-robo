@@ -53,6 +53,7 @@ PRECISION_ALIASES = _pc.PRECISION_ALIASES
 PUBLISHED_RUN_SCHEMA = _pc.PUBLISHED_RUN_SCHEMA
 ComparisonContract = _pc.ComparisonContract
 ContractError = _pc.ContractError
+PublishedRun = _pc.PublishedRun
 SampleRecord = _pc.SampleRecord
 arrays_from_result = _pc.arrays_from_result
 checkpoint_manifest = _pc.checkpoint_manifest
@@ -252,28 +253,63 @@ def _publish_generation(
     return EXIT_OK if gate["status"] == "passed" else EXIT_GATE
 
 
+def _legacy_flat_bundle_names(published: PublishedRun) -> frozenset[str]:
+    """Return normalized legacy flat ``run --out <dir>`` bundle filenames."""
+    labels = set(PRECISION_ALIASES) | {
+        published.baseline_precision,
+        published.candidate_precision,
+    }
+    names = {
+        os.path.normcase(published.baseline_path.name),
+        os.path.normcase(published.candidate_path.name),
+    }
+    for label in labels:
+        names.add(os.path.normcase(f"baseline_{label}.npz"))
+        names.add(os.path.normcase(f"candidate_{label}.npz"))
+    return frozenset(names)
+
+
 def _check_stale_legacy_bundle_paths(
     baseline_path: Path, candidate_path: Path
 ) -> None:
-    """Refuse legacy flat bundle paths beside a newer pointer-based ``report.json``."""
-    checked_dirs: set[Path] = set()
+    """Refuse legacy flat ``run`` bundle paths beside a newer pointer-based ``report.json``."""
+    published_by_dir: dict[
+        Path, tuple[PublishedRun, frozenset[str], frozenset[Path]] | None
+    ] = {}
     for raw_path in (baseline_path, candidate_path):
         bundle_path = raw_path.resolve()
         parent = bundle_path.parent
-        if parent in checked_dirs:
+        if parent not in published_by_dir:
+            pointer = parent / "report.json"
+            if not pointer.is_file():
+                published_by_dir[parent] = None
+            else:
+                try:
+                    published = resolve_published_run(pointer)
+                except (ContractError, OSError):
+                    published_by_dir[parent] = None
+                else:
+                    published_by_dir[parent] = (
+                        published,
+                        _legacy_flat_bundle_names(published),
+                        frozenset(
+                            {
+                                published.baseline_path.resolve(),
+                                published.candidate_path.resolve(),
+                            }
+                        ),
+                    )
+        entry = published_by_dir[parent]
+        if entry is None:
             continue
-        checked_dirs.add(parent)
-        pointer = parent / "report.json"
-        if not pointer.is_file():
-            continue
-        try:
-            published = resolve_published_run(pointer)
-        except ContractError:
-            continue
-        if bundle_path not in {published.baseline_path, published.candidate_path}:
+        published, legacy_names, published_paths = entry
+        if (
+            os.path.normcase(bundle_path.name) in legacy_names
+            and bundle_path not in published_paths
+        ):
             raise ContractError(
                 f"ambiguous upgraded output directory {parent}: {bundle_path.name!r} "
-                f"is a legacy flat bundle beside pointer {pointer} "
+                f"is a legacy flat bundle path beside pointer {published.pointer_path} "
                 f"(current run_id={published.run_id!r} lives under "
                 f"{published.generation_dir}); migrate to `compare --run {parent}` "
                 "for the current published run, or pass explicit paths under "
