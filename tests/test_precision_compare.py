@@ -877,6 +877,8 @@ def test_prefix_gate_counts_only_per_sample_executed_steps() -> None:
 
 def _run_compare_cli_subprocess(
     cli_args: list[str],
+    *,
+    cwd: Path = REPO,
 ) -> subprocess.CompletedProcess[str]:
     return subprocess.run(
         [
@@ -886,7 +888,7 @@ def _run_compare_cli_subprocess(
             *cli_args,
         ],
         check=False,
-        cwd=REPO,
+        cwd=cwd,
         capture_output=True,
         text=True,
     )
@@ -1168,3 +1170,344 @@ def test_upgraded_output_dir_detects_stale_legacy_flat_bundles_and_allows_histor
     cur2_report = json.loads((cur2_out / "report.json").read_text(encoding="utf-8"))
     assert cur2_report["source_run"]["run_id"] == "new-pass"
     assert cur2_report["gates"]["status"] == "passed"
+
+
+@pytest.mark.parametrize(
+    ("published_cand", "independent_cand", "expected_run_rc", "expected_indep_rc"),
+    [
+        # Published run A FAILS (exit 3), independent run B PASSES (exit 0).
+        (1.0, 0.0, 3, 0),
+        # Published run A PASSES (exit 0), independent run B FAILS (exit 3).
+        (0.0, 0.25, 0, 3),
+    ],
+)
+def test_explicit_compare_of_independent_bundles_beside_published_run_matches_isolated_dir(
+    tmp_path: Path,
+    published_cand: float,
+    independent_cand: float,
+    expected_run_rc: int,
+    expected_indep_rc: int,
+) -> None:
+    cli = _cli()
+    shared_dir = tmp_path / "published_dir"
+    isolated_dir = tmp_path / "isolated_dir"
+    shared_dir.mkdir()
+    isolated_dir.mkdir()
+    common_flags = [
+        "--horizon",
+        "4",
+        "--executed-prefix",
+        "2",
+        "--full-action-dim",
+        "10",
+        "--max-prefix-mae",
+        "0.0",
+    ]
+
+    assert (
+        _publish_tiny_generation(
+            cli,
+            out_dir=shared_dir,
+            run_id="run-A",
+            baseline_value=0.0,
+            candidate_value=published_cand,
+        )
+        == expected_run_rc
+    )
+
+    base_actions = np.zeros((4, 7), dtype=np.float32)
+    cand_actions = np.full((4, 7), independent_cand, dtype=np.float32)
+    base_records = [
+        record("sample-b0", "bf16", base_actions, observation="obs-b", noise="noise-b"),
+        record("sample-b1", "bf16", base_actions + 0.5, observation="obs-b1", noise="noise-b1"),
+    ]
+    cand_records = [
+        record(
+            "sample-b0",
+            "int8_dynamic",
+            cand_actions,
+            observation="obs-b",
+            noise="noise-b",
+        ),
+        record(
+            "sample-b1",
+            "int8_dynamic",
+            cand_actions + 0.5,
+            observation="obs-b1",
+            noise="noise-b1",
+        ),
+    ]
+
+    beside_ref = shared_dir / "independent_reference.npz"
+    beside_trial = shared_dir / "independent_trial.npz"
+    isolated_ref = isolated_dir / "independent_reference.npz"
+    isolated_trial = isolated_dir / "independent_trial.npz"
+    for ref_path, trial_path in ((beside_ref, beside_trial), (isolated_ref, isolated_trial)):
+        save_bundle(ref_path, base_records, run_id="run-B")
+        save_bundle(trial_path, cand_records, run_id="run-B")
+
+    beside_out = tmp_path / "B-result.json"
+    isolated_out = tmp_path / "B-isolated.json"
+    beside_proc = _run_compare_cli_subprocess(
+        [
+            "--baseline",
+            str(beside_ref),
+            "--candidate",
+            str(beside_trial),
+            "--out",
+            str(beside_out),
+            *common_flags,
+        ]
+    )
+    isolated_proc = _run_compare_cli_subprocess(
+        [
+            "--baseline",
+            str(isolated_ref),
+            "--candidate",
+            str(isolated_trial),
+            "--out",
+            str(isolated_out),
+            *common_flags,
+        ]
+    )
+
+    assert beside_proc.returncode == expected_indep_rc, beside_proc.stderr
+    assert isolated_proc.returncode == expected_indep_rc, isolated_proc.stderr
+    assert beside_proc.stdout == isolated_proc.stdout
+    assert beside_out.is_file()
+    assert isolated_out.is_file()
+
+    beside_report = json.loads(beside_out.read_text(encoding="utf-8"))
+    isolated_report = json.loads(isolated_out.read_text(encoding="utf-8"))
+    assert "source_run" not in beside_report
+    assert set(beside_report) == set(isolated_report)
+    for key in (
+        "schema",
+        "status",
+        "contract",
+        "metric_domain",
+        "domains",
+        "gripper",
+        "samples",
+        "gates",
+    ):
+        assert beside_report[key] == isolated_report[key]
+    assert [s["sample_id"] for s in beside_report["samples"]] == [
+        "sample-b0",
+        "sample-b1",
+    ]
+    assert beside_report["domains"]["policy_actions"]["slices"]["executed_prefix"][
+        "mae"
+    ] == pytest.approx(independent_cand)
+    assert sorted(beside_report["environment"]["files"].values()) == sorted(
+        isolated_report["environment"]["files"].values()
+    )
+
+    # Relative paths from inside `shared_dir` produce the exact same verdict and metrics.
+    rel_out = tmp_path / "B-relative.json"
+    rel_proc = _run_compare_cli_subprocess(
+        [
+            "--baseline",
+            "independent_reference.npz",
+            "--candidate",
+            "independent_trial.npz",
+            "--out",
+            str(rel_out),
+            *common_flags,
+        ],
+        cwd=shared_dir,
+    )
+    assert rel_proc.returncode == expected_indep_rc, rel_proc.stderr
+    assert rel_proc.stdout == isolated_proc.stdout
+    rel_report = json.loads(rel_out.read_text(encoding="utf-8"))
+    assert {k: v for k, v in rel_report.items() if k != "environment"} == {
+        k: v for k, v in isolated_report.items() if k != "environment"
+    }
+
+    # `compare --run D` still resolves published run A with its opposite verdict.
+    run_a_out = tmp_path / "A-result.json"
+    run_a_proc = _run_compare_cli_subprocess(
+        ["--run", str(shared_dir), "--out", str(run_a_out), *common_flags]
+    )
+    assert run_a_proc.returncode == expected_run_rc, run_a_proc.stderr
+    run_a_report = json.loads(run_a_out.read_text(encoding="utf-8"))
+    assert run_a_report["source_run"]["run_id"] == "run-A"
+    assert [s["sample_id"] for s in run_a_report["samples"]] == ["s0"]
+    assert run_a_report["gates"]["status"] == (
+        "passed" if expected_run_rc == 0 else "failed"
+    )
+
+
+def test_explicit_compare_independent_bundles_with_custom_precision_labels_beside_published_run(
+    tmp_path: Path,
+) -> None:
+    cli = _cli()
+    shared_dir = tmp_path / "published_dir"
+    isolated_dir = tmp_path / "isolated_dir"
+    shared_dir.mkdir()
+    isolated_dir.mkdir()
+    common_flags = [
+        "--horizon",
+        "4",
+        "--executed-prefix",
+        "2",
+        "--full-action-dim",
+        "10",
+        "--max-prefix-mae",
+        "0.0",
+        "--baseline-precision",
+        "fp8_static",
+        "--candidate-precision",
+        "w4a16",
+    ]
+
+    assert (
+        _publish_tiny_generation(
+            cli,
+            out_dir=shared_dir,
+            run_id="run-A",
+            baseline_value=0.0,
+            candidate_value=1.0,
+        )
+        == 3
+    )
+
+    zeros = np.zeros((4, 7), dtype=np.float32)
+    base_rec = [record("custom-s0", "fp8_static", zeros, observation="o", noise="n")]
+    cand_rec = [record("custom-s0", "w4a16", zeros, observation="o", noise="n")]
+    for target_dir in (shared_dir, isolated_dir):
+        save_bundle(target_dir / "custom_ref.npz", base_rec, run_id="run-custom")
+        save_bundle(target_dir / "custom_trial.npz", cand_rec, run_id="run-custom")
+
+    beside_out = tmp_path / "custom_beside.json"
+    iso_out = tmp_path / "custom_iso.json"
+    beside = _run_compare_cli_subprocess(
+        [
+            "--baseline",
+            str(shared_dir / "custom_ref.npz"),
+            "--candidate",
+            str(shared_dir / "custom_trial.npz"),
+            "--out",
+            str(beside_out),
+            *common_flags,
+        ]
+    )
+    iso = _run_compare_cli_subprocess(
+        [
+            "--baseline",
+            str(isolated_dir / "custom_ref.npz"),
+            "--candidate",
+            str(isolated_dir / "custom_trial.npz"),
+            "--out",
+            str(iso_out),
+            *common_flags,
+        ]
+    )
+    assert beside.returncode == 0, beside.stderr
+    assert iso.returncode == 0, iso.stderr
+    beside_report = json.loads(beside_out.read_text(encoding="utf-8"))
+    iso_report = json.loads(iso_out.read_text(encoding="utf-8"))
+    assert beside_report["contract"]["baseline_precision"] == "fp8_static"
+    assert beside_report["contract"]["candidate_precision"] == "w4a16"
+    assert {k: v for k, v in beside_report.items() if k != "environment"} == {
+        k: v for k, v in iso_report.items() if k != "environment"
+    }
+
+
+def test_stale_legacy_flat_bundle_rejected_in_mixed_cross_precision_cross_dir_and_symlink_cases(
+    tmp_path: Path,
+) -> None:
+    cli = _cli()
+    out_dir = tmp_path / "upgraded_dir"
+    other_dir = tmp_path / "other_dir"
+    out_dir.mkdir()
+    other_dir.mkdir()
+    common_flags = [
+        "--horizon",
+        "4",
+        "--executed-prefix",
+        "2",
+        "--full-action-dim",
+        "10",
+        "--max-prefix-mae",
+        "0.0",
+    ]
+
+    assert (
+        _publish_tiny_generation(
+            cli,
+            out_dir=out_dir,
+            run_id="run-A",
+            baseline_value=0.0,
+            candidate_value=1.0,
+        )
+        == 3
+    )
+
+    # Every bundle below has identical zero actions and shared run_id="run-B" so each
+    # pair would otherwise silently PASS (exit 0) if the legacy guard were bypassed.
+    zeros = np.zeros((4, 7), dtype=np.float32)
+    indep_ref = out_dir / "independent_reference.npz"
+    indep_trial = out_dir / "independent_trial.npz"
+    other_ref = other_dir / "independent_reference.npz"
+    legacy_bf16 = out_dir / "baseline_bf16.npz"
+    legacy_fp8 = out_dir / "baseline_fp8_static.npz"
+    legacy_cand_int8 = out_dir / "candidate_int8_dynamic.npz"
+    legacy_cand_fp8 = out_dir / "candidate_fp8_static.npz"
+    for path, prec in (
+        (indep_ref, "bf16"),
+        (indep_trial, "int8_dynamic"),
+        (other_ref, "bf16"),
+        (legacy_bf16, "bf16"),
+        (legacy_fp8, "fp8_static"),
+        (legacy_cand_int8, "int8_dynamic"),
+        (legacy_cand_fp8, "fp8_static"),
+    ):
+        save_bundle(
+            path,
+            [record("s0", prec, zeros, observation="o", noise="n")],
+            run_id="run-B",
+        )
+
+    cases: list[tuple[Path, Path, list[str], Path]] = [
+        # Independent baseline + legacy flat candidate in same dir (catches dir-skip bug).
+        (indep_ref, legacy_cand_int8, [], REPO),
+        # Legacy flat baseline + independent candidate in same dir.
+        (legacy_bf16, indep_trial, [], REPO),
+        # Legacy flat baseline for another known precision + independent candidate.
+        (legacy_fp8, indep_trial, ["--baseline-precision", "fp8_static"], REPO),
+        # Full cross-precision legacy flat pair differing from published bf16/int8_dynamic.
+        (legacy_bf16, legacy_cand_fp8, ["--candidate-precision", "fp8_static"], REPO),
+        # Cross-directory mixed pair (clean independent baseline + legacy flat candidate).
+        (other_ref, legacy_cand_int8, [], REPO),
+        # Relative legacy flat paths invoked from inside the upgraded directory.
+        (Path("baseline_bf16.npz"), Path("candidate_int8_dynamic.npz"), [], out_dir),
+    ]
+
+    # Symlink outside out_dir pointing to a stale legacy flat bundle must also fail closed.
+    link_to_legacy = other_dir / "aliased_reference.npz"
+    try:
+        link_to_legacy.symlink_to(legacy_bf16)
+    except OSError:
+        pass
+    else:
+        cases.append((link_to_legacy, indep_trial, [], REPO))
+
+    for idx, (base_p, cand_p, extra_flags, workdir) in enumerate(cases):
+        rejected_out = tmp_path / f"rejected_{idx}.json"
+        proc = _run_compare_cli_subprocess(
+            [
+                "--baseline",
+                str(base_p),
+                "--candidate",
+                str(cand_p),
+                "--out",
+                str(rejected_out),
+                *common_flags,
+                *extra_flags,
+            ],
+            cwd=workdir,
+        )
+        assert proc.returncode == 1, proc.stdout + proc.stderr
+        assert "compare --run" in proc.stderr
+        assert not rejected_out.exists()
