@@ -336,7 +336,7 @@ def get_model(cfg, torch_dtype=None, *, model_type: Optional[str] = None) -> Apx
           apxinf:
             model_type: pi05           # ApxInf's axis: selects the policy class
             robot: franka_libero
-            precision: bf16
+            model_variant: bf16
             device: cuda:0
             num_action_chunks: 8
 
@@ -346,8 +346,8 @@ def get_model(cfg, torch_dtype=None, *, model_type: Optional[str] = None) -> Apx
     ``AutoPolicy`` sniff the checkpoint layout.
 
     ``torch_dtype`` is accepted for registry-signature compatibility and ignored:
-    the engine's numeric mode is chosen by ``precision``, which selects a compiled
-    kernel path (bf16 / fp8 / int8), not a torch dtype.
+    the engine's numeric mode is chosen by ``model_variant``, which selects a compiled
+    model implementation (e.g. bf16 or fp8_static), not a torch dtype.
     """
     del torch_dtype
 
@@ -359,6 +359,9 @@ def get_model(cfg, torch_dtype=None, *, model_type: Optional[str] = None) -> Apx
         )
 
     block = getattr(cfg, "apxinf", None) or {}
+    has_legacy_option = "precision" in block if isinstance(block, Mapping) else hasattr(block, "precision")
+    if has_legacy_option:
+        raise ValueError("use apxinf.model_variant in the RLinf configuration")
     get = block.get if isinstance(block, Mapping) else (lambda k, d=None: getattr(block, k, d))
 
     return ApxInfActionModel.from_pretrained(
@@ -368,7 +371,7 @@ def get_model(cfg, torch_dtype=None, *, model_type: Optional[str] = None) -> Apx
         num_action_chunks=get("num_action_chunks", None),
         action_dim=get("action_dim", None),
         device=get("device", "cuda:0"),
-        precision=get("precision", "bf16"),
+        model_variant=get("model_variant", "bf16"),
         **(dict(get("policy_kwargs", {}) or {})),
     )
 

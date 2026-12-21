@@ -41,7 +41,7 @@ def parse_args() -> argparse.Namespace:
     )
     parser.add_argument("--model-dir", required=True, type=pathlib.Path)
     parser.add_argument("--robot", default="franka_libero")
-    parser.add_argument("--precision", choices=("auto", "fp8", "bf16", "int8"), default="bf16")
+    parser.add_argument("--model-variant", default="bf16")
     parser.add_argument("--device", default="cuda:0")
     parser.add_argument("--norm-stats", type=pathlib.Path, default=None)
     parser.add_argument("--host", default="0.0.0.0")
@@ -149,7 +149,7 @@ def round_trip(policy) -> None:
 def main() -> None:
     args = parse_args()
 
-    options = {"device": args.device, "precision": args.precision}
+    options = {"device": args.device, "model_variant": args.model_variant}
     if args.norm_stats is not None:
         options["norm_stats"] = args.norm_stats
     policy = build_robot_policy(args.robot, args.model_dir, **options)

@@ -334,7 +334,7 @@ class BuildRobotPolicyTest(unittest.TestCase):
         )
         self._register(preset)
 
-        build_robot_policy("stub_robot", "/nowhere", metadata={"precision": "bf16"})
+        build_robot_policy("stub_robot", "/nowhere", metadata={"model_variant": "bf16"})
 
         self.assertEqual(seen["model_dir"], "/nowhere")
         self.assertEqual(seen["image_keys"], ("cam/high", "cam/wrist"))
@@ -352,7 +352,7 @@ class BuildRobotPolicyTest(unittest.TestCase):
             published["robot_slots"],
             [["base_0_rgb", "cam/high"], ["left_wrist_0_rgb", "cam/wrist"]],
         )
-        self.assertEqual(published["precision"], "bf16")
+        self.assertEqual(published["model_variant"], "bf16")
 
     def test_overrides_replace_only_the_named_fields(self) -> None:
         seen: dict = {}
@@ -420,7 +420,7 @@ class PipelineCompositionTest(unittest.TestCase):
 
 
 class MockModel:
-    """In-process ``BareModel`` stand-in returning a constant normalized action."""
+    """In-process ``ModelRunnerProtocol`` stand-in returning a constant normalized action."""
 
     def __init__(self, num_views: int, value: float = 0.0) -> None:
         self.action_horizon = HORIZON
@@ -572,7 +572,7 @@ class PolicyCompositionTest(unittest.TestCase):
         # Rewiring, not a second load: two handles on one GPU allocation would
         # double the checkpoint's memory and make close() order matter.
         base = self._base()
-        self.assertIs(base.with_adapter().model, base.model)
+        self.assertIs(base.with_adapter().model_runner, base.model_runner)
 
     def test_a_wrapper_cannot_shadow_a_step_it_does_not_own(self) -> None:
         with self.assertRaises(ValueError) as caught:
@@ -630,10 +630,10 @@ class UnitreeG1AdapterTest(unittest.TestCase):
         captured: dict = {}
         with self._patched_loader(captured, _StubComposable()):
             build_robot_policy(
-                "unitree_g1", "/nowhere", model_type="pi05", precision="bf16"
+                "unitree_g1", "/nowhere", model_type="pi05", model_variant="bf16"
             )
         self.assertEqual(captured["model_type"], "pi05")
-        self.assertEqual(captured["precision"], "bf16")
+        self.assertEqual(captured["model_variant"], "bf16")
         self.assertEqual(captured["state_key"], G1_STATE_KEY)
         # Loaded at full model width: delta->absolute must see the whole action
         # before g1_encode truncates it to 16.
@@ -844,7 +844,7 @@ class UnitreeG1ServingTest(unittest.TestCase):
         self.assertEqual(actions.shape, (HORIZON, G1_ROBOT_DIM))
 
         # Cameras land in declared slot order, resized to the model edge.
-        stacked = self.policy.model.images[0]
+        stacked = self.policy.model_runner.images[0]
         self.assertEqual(stacked.shape, (3, IMAGE_SIZE, IMAGE_SIZE, 3))
         for slot, fill in enumerate((10, 20, 30)):
             self.assertEqual(int(stacked[slot].max()), fill, f"slot {slot}")
@@ -951,7 +951,7 @@ class ImageSlotOrderTest(unittest.TestCase):
         # argument is impossible; ignoring it would serve a shape nobody asked for.
         with self.assertRaises(ValueError) as caught:
             Pi05Policy.from_pretrained(
-                "/nonexistent", model=MockModel(num_views=3), num_views=2
+                "/nonexistent", model_runner=MockModel(num_views=3), num_views=2
             )
         self.assertIn("pass num_views to the load call", str(caught.exception))
 
@@ -1240,7 +1240,7 @@ class NormalizationDtypeTest(unittest.TestCase):
         with mock.patch.object(pi05_module, "PromptTokenizer", lambda *a, **k: RecordingTokenizer()):
             return Pi05Policy.from_pretrained(
                 self._checkpoint(),
-                model=MockModel(num_views=len(G1_CAMERAS)),
+                model_runner=MockModel(num_views=len(G1_CAMERAS)),
                 discrete_state=True,
                 state_key=G1_STATE_KEY,
                 image_keys=G1_CAMERAS,

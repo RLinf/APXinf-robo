@@ -33,9 +33,42 @@ __all__ = [
 ]
 
 
-def _build_generic(model_dir, **kwargs):
-    """Default builder: the stock policy, no robot-specific pre/post steps."""
-    return load_policy(model_dir, **kwargs)
+class _ActionLimit:
+    """Apply a deployable action width to any loaded policy."""
+
+    def __init__(self, policy, width: int):
+        self._policy = policy
+        self.action_dim = width
+        self.metadata = {**policy.metadata, "action_dim": width}
+
+    def __getattr__(self, name):
+        return getattr(self._policy, name)
+
+    def infer(self, observation, *, noise=None):
+        result = self._policy.infer(observation, noise=noise)
+        actions = result["actions"][..., :self.action_dim]
+        if "metadata" in result:
+            return {**result, "actions": actions, "metadata": self.metadata}
+        return {**result, "actions": actions}
+
+    __call__ = infer
+
+
+def _build_generic(model_dir, *, action_dim=None, metadata=None, **kwargs):
+    """Load the policy, then apply the robot's output width and metadata."""
+    policy = load_policy(model_dir, **kwargs)
+    try:
+        for key, value in (metadata or {}).items():
+            if key not in policy.metadata:
+                policy.metadata[key] = value
+        if action_dim in (None, 0) or action_dim == policy.action_dim:
+            return policy
+        if not 0 < action_dim <= policy.action_dim:
+            raise ValueError(f"requested {action_dim} actions, policy emits {policy.action_dim}")
+        return _ActionLimit(policy, action_dim)
+    except Exception:
+        policy.close()
+        raise
 
 
 @dataclass(frozen=True)

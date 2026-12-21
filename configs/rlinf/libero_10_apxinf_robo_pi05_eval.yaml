@@ -136,7 +136,7 @@ rollout:
 
     # Read by `rlinf.models.get_model` before it reaches the builder. There is
     # nothing to move or quantize on the torch side: the engine allocated its
-    # device at load time, and its numeric mode is `apxinf.precision` below,
+    # device at load time, and its numeric mode is `apxinf.model_variant` below,
     # which selects a compiled kernel path rather than a torch dtype.
     precision: null
     is_lora: False
@@ -159,7 +159,7 @@ rollout:
       # bf16 is openpi's numeric contract. `auto` resolves to a quantized kernel
       # path on Jetson parts (Orin SM87, Thor SM110), which is a *different*
       # contract -- pin it for a comparable evaluation number.
-      precision: bf16
+      model_variant: bf16
 
       num_action_chunks: ${..num_action_chunks}
       action_dim: ${..action_dim}

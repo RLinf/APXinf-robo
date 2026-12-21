@@ -167,7 +167,7 @@ run of this one are comparable by construction. Turning it off would make
 
 Measured on Thor, 2026-09-10. **The same command, same seed, same container,
 run twice back to back, does not produce the same episodes.** Ten episodes of
-LIBERO-10 task 2, `--seed 7 --precision bf16`, in-process:
+LIBERO-10 task 2, `--seed 7 --model-variant bf16`, in-process:
 
 ```
                               first-action ck   replans   success

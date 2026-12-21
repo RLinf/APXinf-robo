@@ -45,7 +45,7 @@ def parse_args() -> argparse.Namespace:
         description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
     )
     parser.add_argument("--model-dir", required=True, type=pathlib.Path)
-    parser.add_argument("--precision", choices=("auto", "fp8", "bf16", "int8"), default="bf16")
+    parser.add_argument("--model-variant", default="bf16")
     parser.add_argument("--device", default="cuda:0")
     parser.add_argument(
         "--no-tactics",
@@ -65,7 +65,7 @@ def main() -> None:
     model = load_bare_model(
         args.model_dir,
         device=args.device,
-        precision=args.precision,
+        model_variant=args.model_variant,
         **({"tactics": None} if args.no_tactics else {}),
     )
 

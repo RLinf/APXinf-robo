@@ -104,7 +104,7 @@ def build_robot_policy(
             "robot": preset.name,
             "robot_steps": preset.has_robot_steps,
             "robot_slots": [list(pair) for pair in zip(VIEW_SLOTS, keys)],
-            "state_dim": preset.state_dim,
+            **({"state_dim": preset.state_dim} if preset.has_robot_steps else {}),
             **(dict(metadata) if metadata else {}),
         },
         **dict(preset.builder_kwargs),

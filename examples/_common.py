@@ -46,7 +46,7 @@ def policy_kwargs(
     options: Mapping[str, Any],
     *,
     device: str,
-    precision: str,
+    model_variant: str,
     action_dim: int = 0,
     metadata: Optional[Mapping[str, Any]] = None,
 ) -> Dict[str, Any]:
@@ -61,7 +61,7 @@ def policy_kwargs(
         if not isinstance(caller_metadata, dict):
             raise ValueError("policy-options metadata must be a JSON object")
         kwargs["metadata"] = {**caller_metadata, **metadata}
-    kwargs.update(device=device, precision=precision)
+    kwargs.update(device=device, model_variant=model_variant)
     if action_dim:
         kwargs["action_dim"] = action_dim
     return kwargs

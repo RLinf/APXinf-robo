@@ -60,13 +60,13 @@ state routing, the action width, and the robot pre/post steps together.
 apxinf-robo serve \
   --model-dir "$APXINF_MODEL_DIR" \
   --robot franka_libero \
-  --precision bf16 --host 0.0.0.0 --port 8000
+  --model-variant bf16 --host 0.0.0.0 --port 8000
 
 # Unitree G1: 3 cameras, nested keys, state discretized into the prompt
 apxinf-robo serve \
   --model-dir "$G1_MODEL_DIR" \
   --robot unitree_g1 \
-  --precision bf16 --host 0.0.0.0 --port 8000
+  --model-variant bf16 --host 0.0.0.0 --port 8000
 ```
 
 `--robot` defaults to `franka_libero`, so an existing LIBERO launch command needs
@@ -128,7 +128,7 @@ Register a preset for a contract used by multiple deployments.
 apxinf-robo serve \
   --model-dir "$APXINF_MODEL_DIR" --robot franka_libero \
   --image-keys 'observation/image' --num-views 1 \
-  --precision bf16 --port 8000
+  --model-variant bf16 --port 8000
 ```
 
 This drops the trailing view slots at **load** time. It is numerically equivalent
@@ -379,8 +379,9 @@ processor sidecars. Missing optional statistics are reported as identity
 passthrough; declared but unreadable or incompatible statistics are fatal. When
 the checkpoint carries OpenPI `metadata.pt`, `scripts/from_openpi.py` also
 checks the preset against its serialized `TrainConfig` (camera keys, state
-routing, action mode, horizon, and token length). The server runs the same checks
-before loading weights and refuses fatal mismatches.
+routing, action mode, horizon, and token length). Run `inspect` for this
+OpenPI and LeRobot preflight. The serve path uses the selected policy's own
+checkpoint validation and applies the requested robot output width after loading.
 
 Preflight is split across the two repositories along the same line as everything
 else: `apxinf.checkpoints.inspect_checkpoint` answers "what does this checkpoint
@@ -404,7 +405,7 @@ pytest tests/test_robot_presets.py tests/test_preflight.py
 python scripts/from_openpi.py --model-dir "$CKPT" --robot <preset>
 
 # 3. real checkpoint, native contract
-apxinf-robo serve --model-dir "$CKPT" --robot <preset> --precision bf16 --port 8000
+apxinf-robo serve --model-dir "$CKPT" --robot <preset> --model-variant bf16 --port 8000
 #    -> read the "serving robot=..." line; assert every field
 
 # 4. real transport, unmodified openpi client

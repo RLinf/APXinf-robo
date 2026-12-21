@@ -9,7 +9,7 @@ dataset-feature plumbing and action dispatch and swaps only the policy::
     - model = PI0Policy.from_pretrained(model_id)
     - preprocess, postprocess = make_pre_post_processors(model.config, model_id)
     + from apxinf_robo.integrations.lerobot import ApxInfPolicy
-    + model = ApxInfPolicy.from_pretrained(ckpt_dir, device="cuda:0", precision="bf16")
+    + model = ApxInfPolicy.from_pretrained(ckpt_dir, device="cuda:0", model_variant="bf16")
     + preprocess, postprocess = model.make_pre_post_processors()
 
     - obs_frame = build_inference_frame(obs, ds_features=feats, device=device, task=task)
@@ -260,7 +260,7 @@ class ApxInfPolicy:
 
         Dispatches through :func:`apxinf_robo.engine.load_policy`, so the
         concrete policy comes from the checkpoint's ``config.json`` model type.
-        Extra keyword arguments (``device`` / ``precision`` / ``action_dim`` /
+        Extra keyword arguments (``device`` / ``model_variant`` / ``action_dim`` /
         ``image_keys`` / ...) pass straight through to that policy's
         ``from_pretrained``.
 

@@ -12,14 +12,14 @@ from types import SimpleNamespace
 import pytest
 
 from apxinf.checkpoints import detect_checkpoint
-from apxinf_robo import engine
+from apxinf_robo.embodiments import base
 from apxinf_robo.cli import eval_libero
 
 
 def parse(tmp_path, *extra, backend="in-process"):
     return eval_libero.parse_args([
-        "--backend", backend, "--precision", "bf16",
-        "--model-dir", str(tmp_path),
+        "--backend", backend, "--model-variant", "bf16",
+        *(["--model-dir", str(tmp_path)] if backend == "in-process" else []),
         "--results-jsonl", str(tmp_path / "results.jsonl"),
         "--summary-json", str(tmp_path / "summary.json"), *extra,
     ])
@@ -36,9 +36,9 @@ def test_explicit_norm_stats_reaches_checkpoint_loader(monkeypatch, tmp_path):
 
     def load(model_dir, **options):
         loaded.append(detect_checkpoint(model_dir, norm_stats=options["norm_stats"]))
-        return SimpleNamespace(metadata={})
+        return SimpleNamespace(metadata={}, action_dim=7)
 
-    monkeypatch.setattr(engine, "load_policy", load)
+    monkeypatch.setattr(base, "load_policy", load)
     eval_libero.InProcessBackend(parse(tmp_path, "--norm-stats", str(stats)))
     assert loaded[0].norm_stats == stats
     assert loaded[0].normalization.action.values["q01"] == (2.0,) * 7
@@ -49,9 +49,9 @@ def test_omitted_norm_stats_preserves_checkpoint_defaults(monkeypatch, tmp_path)
 
     def load(model_dir, **kwargs):
         options.update(kwargs)
-        return SimpleNamespace(metadata={})
+        return SimpleNamespace(metadata={}, action_dim=7)
 
-    monkeypatch.setattr(engine, "load_policy", load)
+    monkeypatch.setattr(base, "load_policy", load)
     eval_libero.InProcessBackend(parse(tmp_path))
     assert "norm_stats" not in options
 
@@ -62,9 +62,9 @@ def test_libero_wire_keys_come_from_the_preset(monkeypatch, tmp_path):
 
     def load(model_dir, **kwargs):
         options.update(kwargs)
-        return SimpleNamespace(metadata={})
+        return SimpleNamespace(metadata={}, action_dim=7)
 
-    monkeypatch.setattr(engine, "load_policy", load)
+    monkeypatch.setattr(base, "load_policy", load)
     eval_libero.InProcessBackend(parse(tmp_path))
 
     convention = eval_libero.libero_convention()
@@ -79,7 +79,7 @@ def test_websocket_norm_stats_is_rejected(tmp_path, capsys):
     with pytest.raises(SystemExit) as exc:
         parse(tmp_path, "--norm-stats", str(stats), backend="websocket")
     assert exc.value.code == 2
-    assert "pass it to `apxinf-robo serve`" in capsys.readouterr().err
+    assert "pass them to `apxinf-robo serve`" in capsys.readouterr().err
 
 
 def test_missing_norm_stats_is_rejected_before_rollout(tmp_path, capsys):

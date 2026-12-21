@@ -1,17 +1,9 @@
-"""Native LIBERO simulator observations, translated for an ApxInf policy.
+"""Build LIBERO simulator observations for in-process and WebSocket policies.
 
-This is the **in-process** path: the caller holds a live ``Policy`` and feeds it
-frames directly. For the out-of-process path -- a simulator host with no ApxInf
-installed, talking to a WebSocket server -- copy ``scripts/connect_libero.py``
-instead; it is deliberately standalone and shares no code with this module.
-
-The two paths do not build identical state vectors, and that is not an
-oversight: ``libero_state`` here emits one gripper coordinate (7 values) to match
-the evaluation checkpoints this repository was built against, while the
-standalone script emits both raw finger joints (8 values) for the PI0.5-LIBERO
-Panda contract. Which one is right is a property of the checkpoint, so the choice
-belongs to whoever picks the checkpoint -- check it against
-:func:`~apxinf_robo.preflight.check_checkpoint` rather than assuming.
+The evaluator reads the camera and state layout from deployment metadata and
+uses the policy's reported state width when available. The default axis-angle
+layout uses one gripper coordinate. The standalone ``scripts/connect_libero.py``
+uses both finger joints for its PI0.5-LIBERO Panda deployment.
 """
 
 from __future__ import annotations
@@ -40,25 +32,40 @@ def quat_to_axis_angle(quat: np.ndarray) -> np.ndarray:
     return (quat[:3] * 2.0 * math.acos(quat[3]) / denominator).astype(np.float32)
 
 
-def libero_images(base: np.ndarray, wrist: np.ndarray) -> np.ndarray:
-    """Orient raw LIBERO frames; the selected policy owns model-specific resize."""
-    return np.stack(
-        [np.ascontiguousarray(base[::-1, ::-1]), np.ascontiguousarray(wrist[::-1, ::-1])]
-    )
+def libero_images(base: np.ndarray, wrist: np.ndarray, *, orientation="rotate-180") -> np.ndarray:
+    """Orient native camera frames according to the deployment's convention."""
+    if orientation == "rotate-180":
+        return np.stack((base[::-1, ::-1], wrist[::-1, ::-1]))
+    if orientation == "flip-vertical":
+        return np.stack((base[::-1], wrist[::-1]))
+    if orientation == "native":
+        return np.stack((base, wrist))
+    raise ValueError(f"unsupported LIBERO camera orientation {orientation!r}")
 
 
-def libero_state(observation) -> np.ndarray:
-    """Convert LIBERO's two mirrored finger joints to one gripper coordinate."""
+def libero_state(observation, *, layout="axis-angle", width=None):
+    """Build the deployment's proprioception vector from a LIBERO observation."""
     gripper = np.asarray(observation["robot0_gripper_qpos"]).reshape(-1)
+    position = observation["robot0_eef_pos"]
+    quaternion = observation["robot0_eef_quat"]
     if gripper.size != 2:
         raise ValueError(f"robot0_gripper_qpos must have 2 values, got {gripper.size}")
-    return np.concatenate(
-        (
-            observation["robot0_eef_pos"],
-            quat_to_axis_angle(observation["robot0_eef_quat"]),
-            gripper[:1],
-        )
-    ).astype(np.float32, copy=False)
+    if layout == "named-axis-angle" and width in (None, 8):
+        vector = libero_state(observation, width=8)
+        return {
+            **{key: vector[index:index + 1] for index, key in enumerate(
+                ("x", "y", "z", "roll", "pitch", "yaw")
+            )},
+            "gripper": vector[6:],
+        }
+    if layout == "quaternion" and width in (None, 9):
+        parts = (gripper, position, quaternion)
+    elif layout == "axis-angle" and width in (None, 7, 8):
+        fingers = 2 if width == 8 else 1
+        parts = (position, quat_to_axis_angle(quaternion), gripper[:fingers])
+    else:
+        raise ValueError(f"unsupported LIBERO state layout {layout!r} with width {width}")
+    return np.concatenate(parts).astype(np.float32, copy=False)
 
 
 def make_env(task, seed: int):

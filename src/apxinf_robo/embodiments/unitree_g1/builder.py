@@ -77,7 +77,7 @@ def build_unitree_g1_policy(
     chain emits — a policy must not advertise a width no step produces.
 
     Extra ``load_kwargs`` reach the concrete policy's ``from_pretrained``
-    (``device`` / ``precision`` / ``checkpoint`` / ``model_type`` / a pre-built
+    (``device`` / ``model_variant`` / ``checkpoint`` / ``model_type`` / a pre-built
     ``model=`` handle / an injected ``unnormalizer=``, ...).
 
     ``state_key`` and ``image_keys`` are **required and have no defaults**. They

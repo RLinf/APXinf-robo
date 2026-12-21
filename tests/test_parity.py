@@ -42,7 +42,7 @@ from apxinf_robo.engine import INTERFACES, ApxInfEngine
 
 CHECKPOINT = os.environ.get("APXINF_PARITY_CHECKPOINT")
 DEVICE = os.environ.get("APXINF_PARITY_DEVICE", "cuda:0")
-PRECISION = os.environ.get("APXINF_PARITY_PRECISION", "bf16")
+MODEL_VARIANT = os.environ.get("APXINF_PARITY_MODEL_VARIANT", "bf16")
 ROBOT = os.environ.get("APXINF_PARITY_ROBOT", "franka_libero")
 
 needs_checkpoint = unittest.skipIf(
@@ -127,72 +127,21 @@ class InterfaceDisciplineTest(unittest.TestCase):
 
 
 class BareInterfaceLoadTest(unittest.TestCase):
-    """The bare handle is built the way the policy handle is built.
+    def test_runner_receives_the_native_variant_and_options(self):
+        from unittest.mock import Mock, patch
 
-    This is what makes :class:`NumericParityTest` able to pass at all. Tuned GEMM
-    tactics are a *load-time* argument: ``from_pretrained`` resolves them
-    internally, so a bare handle loaded without them runs different kernels and
-    returns different numbers for byte-identical inputs (measured at 2**-8 in the
-    normalized domain on Thor / bf16). Nothing downstream can detect that -- both
-    handles return finite, well-shaped, plausible actions.
-    """
-
-    def setUp(self) -> None:
         from apxinf_robo import engine
 
-        self.engine = engine
-        self.loaded: list = []
-
-        class _FakeModel:
-            @staticmethod
-            def load(model, path, device, precision, **kwargs):
-                self.loaded.append((model, path, device, precision, kwargs))
-                return _FakeBare()
-
-        original_require = engine.require_apxinf
-        original_resolve = engine.resolve_tactics
-        engine.require_apxinf = lambda: type("_FakeApxInf", (), {"Model": _FakeModel})
-        engine.resolve_tactics = lambda *a, **kw: "/tuning/thor-sm110/tactics.json"
-
-        def restore() -> None:
-            engine.require_apxinf = original_require
-            engine.resolve_tactics = original_resolve
-
-        self.addCleanup(restore)
-
-    def test_tactics_are_resolved_by_default(self) -> None:
-        self.engine.load_bare_model("/ckpt", device="cuda:0", precision="bf16")
-        self.assertEqual(
-            self.loaded[0][4].get("tactics"), "/tuning/thor-sm110/tactics.json"
+        runner = Mock()
+        with patch.object(engine, "require_apxinf", return_value=runner):
+            engine.load_bare_model(
+                "/ckpt", model="walloss", device="cuda:0",
+                model_variant="fp8_dynamic", tactics="/recipes",
+            )
+        runner.ModelRunner.load.assert_called_once_with(
+            "walloss", "/ckpt", device="cuda:0",
+            model_variant="fp8_dynamic", tactics="/recipes",
         )
-
-    def test_the_checkpoint_is_offered_so_a_local_tactics_json_can_win(self) -> None:
-        seen: list = []
-        self.engine.resolve_tactics = lambda *a, **kw: seen.append(kw) or None
-        self.engine.load_bare_model("/ckpt", device="cuda:0", precision="bf16")
-        self.assertEqual(str(seen[0]["model_dir"]), "/ckpt")
-        # Resolving to nothing must not pass ``tactics=None`` down.
-        self.assertNotIn("tactics", self.loaded[0][4])
-
-    def test_an_explicit_tactics_file_wins(self) -> None:
-        self.engine.load_bare_model("/ckpt", tactics="/mine.json")
-        self.assertEqual(self.loaded[0][4]["tactics"], "/mine.json")
-
-    def test_tactics_none_opts_out(self) -> None:
-        # An explicit opt-out, for measuring what the tuning is worth.
-        self.engine.load_bare_model("/ckpt", tactics=None)
-        self.assertNotIn("tactics", self.loaded[0][4])
-
-    def test_a_family_whose_l2_does_not_auto_select_is_left_alone(self) -> None:
-        # WallossPolicy.from_pretrained only forwards an explicit tactics=, so
-        # auto-selecting here would tune L1 against an untuned L2 -- trading
-        # pi05's divergence for WallOSS's rather than removing one.
-        self.engine.load_bare_model("/ckpt", model="walloss")
-        self.assertNotIn("tactics", self.loaded[0][4])
-        # ...but an explicit file is still honoured, for a caller that knows.
-        self.loaded.clear()
-        self.engine.load_bare_model("/ckpt", model="walloss", tactics="/mine.json")
-        self.assertEqual(self.loaded[0][4]["tactics"], "/mine.json")
 
 
 class _RecordingModel:
@@ -285,10 +234,11 @@ class NumericParityTest(unittest.TestCase):
         from apxinf_robo.presets import build_robot_policy
 
         policy = build_robot_policy(
-            ROBOT, CHECKPOINT, device=DEVICE, precision=PRECISION
+            ROBOT, CHECKPOINT, device=DEVICE, model_variant=MODEL_VARIANT, action_dim=0,
+            **cls.tuning_options(),
         )
-        recorder = _RecordingModel(policy.model)
-        policy.model = recorder
+        recorder = _RecordingModel(policy.model_runner)
+        policy.model_runner = recorder
 
         # Pin the noise: with internal sampling the two runs draw from different
         # RNG streams and would differ for a reason that is not drift.
@@ -306,6 +256,11 @@ class NumericParityTest(unittest.TestCase):
         assert len(recorder.calls) == 1, f"expected 1 model call, saw {len(recorder.calls)}"
         cls.recorded = recorder.calls[0]
         cls.l2 = np.asarray(result["normalized_actions"], np.float32)
+
+    @staticmethod
+    def tuning_options():
+        tactics = os.environ.get("APXINF_PARITY_TACTICS")
+        return {"tactics": tactics} if tactics else {}
 
     @staticmethod
     def _observation():
@@ -328,7 +283,8 @@ class NumericParityTest(unittest.TestCase):
 
         rgb, layout, token_ids, noise = self.recorded
         bare = load_bare_model(
-            CHECKPOINT, device=DEVICE, precision=PRECISION, **load_kwargs
+            CHECKPOINT, device=DEVICE, model_variant=MODEL_VARIANT,
+            **{**self.tuning_options(), **load_kwargs}
         )
         return np.asarray(bare.infer_rgb(rgb, layout, token_ids, noise), np.float32)
 
@@ -344,31 +300,6 @@ class NumericParityTest(unittest.TestCase):
             ),
         )
 
-    def test_dropping_the_tuned_tactics_is_what_broke_that_parity(self) -> None:
-        """The divergence is real, so pin its cause rather than describing it.
-
-        ``tactics=None`` forces the provider-default kernels, which is what a
-        bare handle got before ``load_bare_model`` started resolving what
-        ``from_pretrained`` resolves. The inputs are byte-identical to the
-        passing case above, so this isolates the divergence to a *load-time*
-        argument: nothing about preprocessing changed between the two replays.
-
-        If this ever stops diverging the tuning has become a no-op for this
-        checkpoint on this device, which is worth knowing -- but it is not a
-        reason to keep L1 loading differently from L2, so the test asserts the
-        difference rather than skipping.
-        """
-        untuned = self._replay(tactics=None)
-        if np.array_equal(untuned, self.l2):
-            self.skipTest(
-                "the tuned and default kernels agree bitwise on this device, so "
-                "there is no divergence here to pin"
-            )
-        delta = float(np.abs(untuned - self.l2).max())
-        self.assertGreater(delta, 0.0)
-        # Small enough to survive every shape and finiteness check downstream,
-        # which is exactly why it went unnoticed.
-        self.assertLess(delta, 1.0, f"max |delta| = {delta}")
 
 
 def _set(observation: dict, key: str, value) -> None:

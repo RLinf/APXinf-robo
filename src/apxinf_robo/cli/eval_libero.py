@@ -26,12 +26,12 @@ Adding a new model needs no change here: register a policy in ``apxinf.policies`
 <name> --model-dir <ckpt>`` (or serve it and use ``--backend websocket``).
 
     # websocket (server already running)
-    apxinf-robo eval-libero --backend websocket --precision bf16 \
+    apxinf-robo eval-libero --backend websocket --model-variant bf16 \
         --suite libero_10 --results-jsonl r.jsonl --summary-json s.json
 
     # in-process (no server)
     apxinf-robo eval-libero --backend in-process --model-dir /path/ckpt \
-        --precision bf16 --action-dim 7 --suite libero_10 \
+        --model-variant bf16 --action-dim 7 --suite libero_10 \
         --results-jsonl r.jsonl --summary-json s.json
 """
 
@@ -46,11 +46,12 @@ import pathlib
 import sys
 import time
 import traceback
-from typing import Optional, Protocol, Tuple
+from typing import Mapping, Optional, Protocol, Tuple
 
 import numpy as np
 
 from ..envs.libero import libero_images, libero_state, make_env
+from .policy import add_policy_options, has_policy_load_options, load_deployment
 
 # --- rollout protocol constants (OpenPI's public PI0.5 LIBERO configuration) ---
 LIBERO_ACTION_DIM = 7
@@ -97,12 +98,12 @@ def libero_convention():
 # --- LIBERO harness: resumable ledger + summary aggregation -------------------
 
 
-def completed_runs(path: pathlib.Path, precision: str) -> dict[LedgerKey, dict]:
+def completed_runs(path: pathlib.Path, model_variant: str, model_type: Optional[str]) -> dict[LedgerKey, dict]:
     """Load the ``status == "completed"`` rows from a resumable ledger.
 
     Keyed by ``(suite, task_id, trial_id)`` so one ledger can hold several suites
-    without ``task_id=0`` colliding across them. The precision guard rejects a
-    ledger written at a different precision than the one requested now.
+    without ``task_id=0`` colliding across them. Rows must match the loaded model
+    family and variant.
     """
     result: dict[LedgerKey, dict] = {}
     if not path.exists():
@@ -111,10 +112,15 @@ def completed_runs(path: pathlib.Path, precision: str) -> dict[LedgerKey, dict]:
         if not line.strip():
             continue
         item = json.loads(line)
-        item_precision = item.get("precision", "fp8")
-        if item_precision != precision:
+        item_model_variant = item.get("model_variant")
+        if item_model_variant != model_variant:
             raise ValueError(
-                f"ledger precision is {item_precision!r}, requested {precision!r} "
+                f"ledger model_variant is {item_model_variant!r}, requested {model_variant!r} "
+                f"at line {line_number}"
+            )
+        if item.get("model_type") != model_type:
+            raise ValueError(
+                f"ledger model_type is {item.get('model_type')!r}, expected {model_type!r} "
                 f"at line {line_number}"
             )
         if item.get("status") == "completed":
@@ -141,8 +147,9 @@ def write_summary(
     path: pathlib.Path,
     ledger: dict[LedgerKey, dict],
     expected_keys: set[LedgerKey],
-    precision: str,
+    model_variant: str,
     transport: str,
+    model_type: Optional[str],
 ) -> None:
     """Write the aggregate summary, grouped per-suite then per-task."""
     per_suite: dict[str, dict] = {}
@@ -172,10 +179,11 @@ def write_summary(
         }
     rows = list(ledger.values())
     document = {
-        "schema": "apxinf.libero-eval.v2",
+        "schema": "apxinf.libero-eval.v3",
+        "model_type": model_type,
         "suites": sorted({key[0] for key in expected_keys}),
         "transport": transport,
-        "precision": precision,
+        "model_variant": model_variant,
         "expected_runs": len(expected_keys),
         "completed_runs": len(rows),
         "missing_runs": [
@@ -256,7 +264,7 @@ class Backend(Protocol):
         self,
         base: np.ndarray,
         wrist: np.ndarray,
-        state: np.ndarray,
+        state: np.ndarray | Mapping[str, np.ndarray],
         prompt: str,
         noise: Optional[np.ndarray] = None,
     ) -> Tuple[np.ndarray, Optional[np.ndarray], dict]:
@@ -290,6 +298,8 @@ def _assert_server_speaks_the_same_dialect(metadata) -> None:
     accuracy regression. Metadata the server does not publish is not asserted.
     """
     convention = libero_convention()
+    if metadata.get("action_dim", LIBERO_ACTION_DIM) != LIBERO_ACTION_DIM:
+        raise RuntimeError(f"LIBERO requires action vectors of width {LIBERO_ACTION_DIM}")
     expected = {
         "image_keys": list(convention.image_keys),
         "state_key": convention.state_key,
@@ -302,6 +312,8 @@ def _assert_server_speaks_the_same_dialect(metadata) -> None:
         got = metadata[field]
         if isinstance(want, list):
             got = list(got) if isinstance(got, (list, tuple)) else got
+        if field == "image_keys" and isinstance(got, list) and sorted(got) == sorted(want):
+            continue
         if got != want:
             mismatches.append(f"{field}: server {got!r}, evaluator {want!r}")
     if mismatches:
@@ -314,7 +326,7 @@ def _assert_server_speaks_the_same_dialect(metadata) -> None:
 class WebsocketBackend:
     """Reach an OpenPI-compatible server through the unmodified ``openpi_client``."""
 
-    def __init__(self, host: str, port: int, expected_precision: str) -> None:
+    def __init__(self, host: str, port: int, expected_model_variant: str) -> None:
         from openpi_client import websocket_client_policy
 
         # WebsocketClientPolicy honours the ambient proxy; exempt the target host
@@ -327,11 +339,11 @@ class WebsocketBackend:
             os.environ[variable] = ",".join(entries)
         self._client = websocket_client_policy.WebsocketClientPolicy(host, port)
         self.metadata = self._client.get_server_metadata()
-        actual_precision = self.metadata.get("precision")
-        if actual_precision != expected_precision:
+        actual_model_variant = self.metadata.get("model_variant")
+        if actual_model_variant != expected_model_variant:
             self.close()
             raise RuntimeError(
-                f"server precision is {actual_precision!r}, expected {expected_precision!r}"
+                f"server model_variant is {actual_model_variant!r}, expected {expected_model_variant!r}"
             )
         try:
             _assert_server_speaks_the_same_dialect(self.metadata)
@@ -373,55 +385,26 @@ class WebsocketBackend:
 class InProcessBackend:
     """Build the policy in this process and call ``policy.infer`` directly.
 
-    Model-agnostic: :func:`apxinf_robo.engine.load_policy` dispatches on the
-    checkpoint's ``config.json`` model type (overridable with ``--model-type``),
-    so a future ``GrootPolicy`` runs here with no change to this file.
+    Uses the same deployment loader as the WebSocket server.
     """
 
     def __init__(self, args: argparse.Namespace) -> None:
-        # Lazy: loading the engine pulls in the policy stack; websocket-only
-        # users never pay for it.
-        from ..engine import load_policy
-
-        options = {
-            "checkpoint": args.checkpoint,
-            "calibration": args.calibration,
-            "tactics": args.tactics,
-            "tokenizer_path": args.tokenizer,
-            "norm_stats": args.norm_stats,
-            "norm_key": args.norm_key,
-            "action_horizon": args.action_horizon,
-            "num_views": args.num_views,
-            "num_flow_steps": args.num_flow_steps,
-            "flow_start_time": args.flow_start_time,
-            "discrete_state": args.discrete_state,
-            "seed": args.model_seed if args.model_seed is not None else args.seed,
-        }
-        convention = libero_convention()
-        self._policy = load_policy(
-            args.model_dir,
-            model_type=args.model_type,
-            device=args.device,
-            precision=args.precision,
-            action_dim=(args.action_dim or None),
-            # LIBERO's wire keys, read from the ``franka_libero`` preset rather
-            # than restated: the policy layer holds no dataset's convention as a
-            # default, and this evaluator should not become a second source of
-            # truth for what "LIBERO keys" means.
-            image_keys=convention.image_keys,
-            state_key=convention.state_key,
-            prompt_key=convention.prompt_key,
-            metadata={"precision": args.precision, "policy": "libero"},
-            **{name: value for name, value in options.items() if value is not None},
-        )
-        self.metadata = dict(getattr(self._policy, "metadata", {}))
+        self._policy = load_deployment(args, LIBERO_PRESET)
+        self.metadata = dict(self._policy.metadata)
+        try:
+            _assert_server_speaks_the_same_dialect(self.metadata)
+        except RuntimeError:
+            self.close()
+            raise
 
     def infer(
         self, base, wrist, state, prompt, noise=None
-    ) -> Tuple[np.ndarray, np.ndarray, dict]:
+    ) -> Tuple[np.ndarray, Optional[np.ndarray], dict]:
         result = self._policy.infer(_observation(base, wrist, state, prompt), noise=noise)
         actions = np.asarray(result["actions"], dtype=np.float32)
-        normalized = np.asarray(result["normalized_actions"], dtype=np.float32)
+        normalized = result.get("normalized_actions")
+        if normalized is not None:
+            normalized = np.asarray(normalized, dtype=np.float32)
         timing = result.get("timing", {}) or {}
         model_ms = float(timing.get("model_ms", 0.0))
         total_ms = float(timing.get("total_ms", model_ms))
@@ -438,7 +421,7 @@ class InProcessBackend:
 
 def build_backend(args: argparse.Namespace) -> Backend:
     if args.backend == "websocket":
-        return WebsocketBackend(args.host, args.port, args.precision)
+        return WebsocketBackend(args.host, args.port, args.model_variant)
     return InProcessBackend(args)
 
 
@@ -496,8 +479,13 @@ def run_episode(
             images = libero_images(
                 observation["agentview_image"],
                 observation["robot0_eye_in_hand_image"],
+                orientation=backend.metadata.get("camera_orientation", "rotate-180"),
             )
-            state = libero_state(observation)
+            state = libero_state(
+                observation,
+                layout=backend.metadata.get("state_layout", "axis-angle"),
+                width=backend.metadata.get("state_dim"),
+            )
             preprocess_seconds += time.perf_counter() - preprocess_started
 
             noise = None
@@ -538,6 +526,9 @@ def run_episode(
                 )
             if not np.isfinite(actions).all():
                 raise FloatingPointError("backend returned non-finite actions")
+            if backend.metadata.get("gripper_mode") == "binary-open":
+                actions = actions.copy()
+                actions[:, -1] = -np.sign(2 * actions[:, -1] - 1)
             if warm_start:
                 if normalized_actions is None:
                     raise RuntimeError("warm-start requires backend normalized_actions")
@@ -609,7 +600,7 @@ def build_parser() -> argparse.ArgumentParser:
         "--backend", choices=("websocket", "in-process"), required=True,
         help="reach the model through a running server, or build it in-process",
     )
-    parser.add_argument("--precision", choices=("fp8", "bf16", "int8"), required=True)
+    parser.add_argument("--model-variant", required=True)
     parser.add_argument("--suite", default="libero_10", choices=(*ALL_SUITES, "all"))
     parser.add_argument(
         "--tasks", default="all",
@@ -617,11 +608,6 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument("--trials-per-task", type=int, default=10)
     parser.add_argument("--seed", type=int, default=7)
-    parser.add_argument(
-        "--model-seed",
-        type=int,
-        help="in-process model sampling seed (default: reuse --seed)",
-    )
     parser.add_argument(
         "--replan-steps",
         type=int,
@@ -643,49 +629,7 @@ def build_parser() -> argparse.ArgumentParser:
     websocket.add_argument("--port", type=int, default=8000)
 
     in_process = parser.add_argument_group("in-process backend")
-    in_process.add_argument("--model-dir", type=pathlib.Path)
-    in_process.add_argument("--model-type", default=None, help="override config.json model type")
-    in_process.add_argument("--checkpoint", type=pathlib.Path)
-    in_process.add_argument("--device", default="cuda:0")
-    in_process.add_argument("--calibration", type=pathlib.Path)
-    in_process.add_argument("--tactics", type=pathlib.Path, help=argparse.SUPPRESS)
-    in_process.add_argument("--tokenizer", type=pathlib.Path)
-    in_process.add_argument(
-        "--norm-stats", type=pathlib.Path,
-        help="explicit OpenPI-style norm_stats.json; overrides checkpoint normalization",
-    )
-    in_process.add_argument("--norm-key")
-    in_process.add_argument("--action-dim", type=int, default=7, help="0 keeps the full vector")
-    in_process.add_argument(
-        "--num-views",
-        type=int,
-        default=None,
-        help="load fewer camera views than the checkpoint declares; LIBERO uses 2",
-    )
-    in_process.add_argument(
-        "--num-flow-steps",
-        type=int,
-        default=None,
-        help="override the checkpoint's diffusion/flow inference steps",
-    )
-    in_process.add_argument(
-        "--flow-start-time",
-        type=float,
-        default=None,
-        help=(
-            "override reverse-flow start time; with --warm-start this defaults to "
-            "1-alpha, and without --warm-start values below 1.0 run partial flow "
-            "from pure noise"
-        ),
-    )
-    in_process.add_argument(
-        "--action-horizon",
-        type=int,
-        default=None,
-        help="override the checkpoint's chunk length (default: its config.json "
-        f"value; must be >= the {REPLAN_STEPS}-step replan stride)",
-    )
-    in_process.add_argument("--discrete-state", action="store_true", default=None)
+    add_policy_options(in_process)
 
     warm = parser.add_argument_group("warm start")
     warm.add_argument(
@@ -710,12 +654,12 @@ def parse_args(argv=None) -> argparse.Namespace:
     args = parser.parse_args(argv)
     if args.backend == "in-process" and args.model_dir is None:
         parser.error("--backend in-process requires --model-dir")
+    if args.backend == "websocket" and has_policy_load_options(args):
+        parser.error(
+            "checkpoint and policy options apply in-process. "
+            "For WebSocket pass them to `apxinf-robo serve`"
+        )
     if args.norm_stats is not None:
-        if args.backend == "websocket":
-            parser.error(
-                "--norm-stats applies to --backend in-process; for the websocket "
-                "backend pass it to `apxinf-robo serve` instead"
-            )
         if not args.norm_stats.is_file():
             parser.error("--norm-stats must name an existing file")
     if not (0.0 <= args.warm_start_alpha <= 1.0):
@@ -742,13 +686,6 @@ def parse_args(argv=None) -> argparse.Namespace:
             flush=True,
         )
     if args.action_horizon is not None:
-        # The websocket backend gets its horizon from whatever the server loaded,
-        # so accepting the flag here would silently do nothing.
-        if args.backend == "websocket":
-            parser.error(
-                "--action-horizon applies to --backend in-process; for the websocket "
-                "backend pass it to `apxinf-robo serve` instead"
-            )
         if args.action_horizon < args.replan_steps:
             parser.error(
                 f"--action-horizon must be >= {args.replan_steps} (the rollout consumes "
@@ -805,17 +742,18 @@ def main(argv=None) -> None:
         for task_id in task_ids
         for trial_id in range(args.trials_per_task)
     }
-    ledger = completed_runs(args.results_jsonl, args.precision)
-    unexpected = set(ledger) - expected_keys
-    if unexpected:
-        raise ValueError(
-            f"ledger contains runs outside requested scope: {sorted(unexpected)}"
-        )
-    write_summary(args.summary_json, ledger, expected_keys, args.precision, transport)
-
     backend = build_backend(args)
-    print(f"backend={args.backend} metadata={backend.metadata}", flush=True)
     try:
+        model_type = backend.metadata.get("model_type", args.model_type)
+        model_variant = backend.metadata.get("model_variant", args.model_variant)
+        ledger = completed_runs(args.results_jsonl, model_variant, model_type)
+        unexpected = set(ledger) - expected_keys
+        if unexpected:
+            raise ValueError(
+                f"ledger contains runs outside requested scope: {sorted(unexpected)}"
+            )
+        write_summary(args.summary_json, ledger, expected_keys, model_variant, transport, model_type)
+        print(f"backend={args.backend} metadata={backend.metadata}", flush=True)
         for name, suite in suites.items():
             for task_id in task_ids_by_suite[name]:
                 task = suite.get_task(task_id)
@@ -851,12 +789,13 @@ def main(argv=None) -> None:
                                     args.settle_gripper,
                                 )
                                 record["attempt"] = attempt
-                                record["precision"] = args.precision
+                                record["model_variant"] = model_variant
+                                record["model_type"] = model_type
                                 append_record(args.results_jsonl, record)
                                 ledger[(name, task_id, trial_id)] = record
                                 write_summary(
                                     args.summary_json, ledger, expected_keys,
-                                    args.precision, transport,
+                                    model_variant, transport, model_type,
                                 )
                                 print(
                                     f"{name} task={task_id} trial={trial_id} "
@@ -873,7 +812,8 @@ def main(argv=None) -> None:
                                     "task_id": task_id,
                                     "trial_id": trial_id,
                                     "attempt": attempt,
-                                    "precision": args.precision,
+                                    "model_variant": model_variant,
+                                    "model_type": model_type,
                                     "transport": transport,
                                     "error": repr(error),
                                     "traceback": traceback.format_exc(),
@@ -893,7 +833,7 @@ def main(argv=None) -> None:
     finally:
         backend.close()
 
-    write_summary(args.summary_json, ledger, expected_keys, args.precision, transport)
+    write_summary(args.summary_json, ledger, expected_keys, model_variant, transport, model_type)
     missing = expected_keys - set(ledger)
     if missing:
         raise RuntimeError(f"evaluation incomplete; missing {sorted(missing)}")

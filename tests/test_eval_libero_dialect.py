@@ -17,7 +17,7 @@ from apxinf_robo.cli import eval_libero
 def served_metadata(**overrides):
     convention = eval_libero.libero_convention()
     metadata = {
-        "precision": "bf16",
+        "model_variant": "bf16",
         "image_keys": list(convention.image_keys),
         "state_key": convention.state_key,
         "prompt_key": convention.prompt_key,
@@ -57,4 +57,4 @@ def test_mismatched_field_fails_at_connect(field, value):
 
 def test_unpublished_fields_are_not_asserted():
     """A non-ApxInf OpenPI server publishes less; that is not a known mismatch."""
-    eval_libero._assert_server_speaks_the_same_dialect({"precision": "bf16"})
+    eval_libero._assert_server_speaks_the_same_dialect({"model_variant": "bf16"})

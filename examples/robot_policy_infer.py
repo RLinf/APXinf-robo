@@ -40,7 +40,7 @@ def parse_args() -> argparse.Namespace:
         default="franka_libero",
         help="named Embodiment x Convention pairing to serve the checkpoint under",
     )
-    parser.add_argument("--precision", choices=("auto", "fp8", "bf16", "int8"), default="bf16")
+    parser.add_argument("--model-variant", default="bf16")
     parser.add_argument("--device", default="cuda:0")
     parser.add_argument(
         "--norm-stats",
@@ -63,7 +63,7 @@ def main() -> None:
     args = parse_args()
 
     options = policy_kwargs(
-        args.policy_options, device=args.device, precision=args.precision
+        args.policy_options, device=args.device, model_variant=args.model_variant
     )
     if args.norm_stats is not None:
         options["norm_stats"] = args.norm_stats

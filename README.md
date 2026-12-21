@@ -26,13 +26,13 @@ Make sure you have ApxInf built and installed, see [Build APXinf-robo](#build-ap
 Benchmarking PI-0.5 with randomly generated weights.
 
 ```bash
-python scripts/bench_pi05.py --random-weights --precision bf16 --layer l1 \
+python scripts/bench_pi05.py --random-weights --model-variant bf16 --layer l1 \
   --views 2 --token-count 10 --action-horizon 10 --num-flow-steps 10 \
   --warmup 10 --samples 100 --autotune
 ```
 
 ```bash
-python scripts/bench_pi05.py --random-weights --precision fp8 --layer l1 \
+python scripts/bench_pi05.py --random-weights --model-variant fp8_static --layer l1 \
   --views 2 --token-count 10 --action-horizon 10 --num-flow-steps 10 --autotune
 ```
 
@@ -45,7 +45,7 @@ Reported latency is P50 over 30 samples after 10 warm-up iterations
 import numpy as np
 from apxinf_robo import build_robot_policy
 
-policy = build_robot_policy("franka_libero", "<path-to-model>", precision="bf16")
+policy = build_robot_policy("franka_libero", "<path-to-model>", model_variant="bf16")
 
 observation = {
     key: np.zeros((256, 256, 3), np.uint8)
@@ -71,7 +71,7 @@ Resize, tokenization, normalization, and the flow sampler all run inside `infer`
 
 ```bash
 apxinf-robo serve --robot franka_libero \
-  --model-dir <path-to-model> --precision bf16 --port 8000
+  --model-dir <path-to-model> --model-variant bf16 --port 8000
 ```
 
 An unmodified `openpi-client` connects to it:
@@ -166,7 +166,7 @@ Confirm the binding imports and reaches the GPU:
 
 ```bash
 python -c 'import apxinf_py; print(apxinf_py.__version__)'
-python scripts/bench_pi05.py --random-weights --precision bf16 --layer l1 --samples 5
+python scripts/bench_pi05.py --random-weights --model-variant bf16 --layer l1 --samples 5
 ```
 
 Needs a Linux host with an NVIDIA driver and a CUDA toolkit, a stable Rust
@@ -187,7 +187,7 @@ still leaves you the control you need.
 All three reach the engine through `apxinf_robo.engine`, the one module in this
 package that imports `apxinf` — so pinning a new submodule SHA is one diff to
 read and a compatibility shim has one place to live. The engine's own names
-(`apxinf.Model`, `apxinf.AutoPolicy`, `apxinf.serving.WebsocketPolicyServer`)
+(`apxinf.ModelRunner`, `apxinf.AutoPolicy`, `apxinf.serving.WebsocketPolicyServer`)
 still work, but they are not this package's seam; see
 [Adding an embodiment](doc/adding-an-embodiment.md).
 
@@ -199,7 +199,7 @@ already-resized frames and returns a **normalized-domain** chunk.
 ```python
 from apxinf_robo import load_bare_model
 
-model = load_bare_model("<path-to-model>", precision="bf16")
+model = load_bare_model("<path-to-model>", model_variant="bf16")
 
 # rgb: uint8 [views, H, W, 3] at model.image_size; tokens: uint32; noise: float32
 actions = model.infer_rgb(rgb, "nhwc", token_ids, noise)   # (H, action_dim)
@@ -220,7 +220,7 @@ from apxinf_robo import build_robot_policy
 
 policy = build_robot_policy(
     "franka_libero", "<path-to-model>",
-    precision="bf16",
+    model_variant="bf16",
 )
 
 policy.metadata             # robot, robot_slots, image_keys, state_key, action_horizon, ...
@@ -248,7 +248,7 @@ from apxinf_robo import load_policy
 
 policy = load_policy(
     "<path-to-model>",
-    precision="bf16",
+    model_variant="bf16",
     action_dim=None,        # default: infer the model's full vector from checkpoint weights
 )
 ```
@@ -267,7 +267,7 @@ observation dict you already send.
 ```python
 from apxinf_robo import build_robot_policy, websocket_server
 
-policy = build_robot_policy("unitree_g1", "<path-to-model>", precision="bf16")
+policy = build_robot_policy("unitree_g1", "<path-to-model>", model_variant="bf16")
 websocket_server(policy, "0.0.0.0", 8000).serve_forever()
 ```
 
@@ -301,12 +301,12 @@ calibration.
 
 ```bash
 apxinf-robo serve --robot franka_libero \
-  --model-dir <path-to-model> --precision bf16 \
+  --model-dir <path-to-model> --model-variant bf16 \
   --port 8000
 ```
 
 ```python
-policy = build_robot_policy("franka_libero", "<path-to-model>", precision="bf16")
+policy = build_robot_policy("franka_libero", "<path-to-model>", model_variant="bf16")
 ```
 
 ### FP8
@@ -320,7 +320,7 @@ deployment data explicitly; when omitted, ApxInf falls back to
 
 ```bash
 apxinf-robo serve --robot franka_libero \
-  --model-dir <path-to-model> --precision fp8 \
+  --model-dir <path-to-model> --model-variant fp8_static \
   --calibration <path-to-calibration.json> \
   --port 8000
 ```
@@ -328,7 +328,7 @@ apxinf-robo serve --robot franka_libero \
 ```python
 policy = build_robot_policy(
     "franka_libero", "<path-to-model>",
-    precision="fp8",
+    model_variant="fp8_static",
     calibration="<path-to-calibration.json>",
 )
 ```
@@ -377,11 +377,11 @@ checkpoint.
 
 ```bash
 apxinf-robo serve --robot franka_libero \
-  --model-dir <path-to-model> --precision int8 --port 8000
+  --model-dir <path-to-model> --model-variant int8_dynamic --port 8000
 ```
 
 ```python
-policy = build_robot_policy("franka_libero", "<path-to-model>", precision="int8")
+policy = build_robot_policy("franka_libero", "<path-to-model>", model_variant="int8_dynamic")
 ```
 
 
@@ -437,7 +437,7 @@ pip install -e <path-to-openpi>/packages/openpi-client
 ```bash
 apxinf-robo eval-libero --backend in-process --model-dir <path-to-model> \
   --norm-stats <path-to-model>/norm_stats.json \
-  --precision bf16 --action-horizon 10 \
+  --model-variant bf16 --action-horizon 10 \
   --suite libero_10 --tasks all --trials-per-task 50 \
   --results-jsonl <out-dir>/results.jsonl --summary-json <out-dir>/summary.json
 ```
@@ -455,12 +455,53 @@ That is the published protocol: all 10 LIBERO-10 tasks x 50 episodes at seed 7
   alone.
 - `--backend websocket --host <h> --port <p>` evaluates a running
   [server](#openpi-compatible-serving) instead, on this machine or another. The
-  model flags belong to the server there, and `--precision` only asserts what
+  model flags belong to the server there, and `--model-variant` only asserts what
   the server reports, so a mismatch fails at connect instead of skewing a run.
   Pass `--norm-stats <path-to-model>/norm_stats.json` to `apxinf-robo serve`
   when serving this checkpoint.
 - Runs are resumable: completed task/trial rows in the JSONL ledger are skipped,
   and the summary reports success rate alongside per-segment latency.
+
+
+### GR00T N1.7, π0-FAST, SmolVLA and Cosmos-Policy
+
+Use the checkpoint's native `--model-variant` value. The same deployment flags, including `--model-seed`,
+work with `serve --robot franka_libero` and `eval-libero --backend in-process`.
+`--policy-options` accepts a JSON object of extra arguments for ApxInf's
+`AutoPolicy`. Explicit options are validated by the selected policy.
+
+| LIBERO checkpoint | Example options in addition to `--model-dir` and `--model-variant bf16` |
+|---|---|
+| GR00T N1.7 LIBERO | `--state-layout named-axis-angle --gripper-mode binary-open`. Install the pinned Isaac-GR00T environment and prepare the checkpoint's Cosmos processor assets. |
+| π0-FAST LIBERO | Store both tokenizer bundles under the checkpoint assets, or supply `tokenizer_path` and `fast_tokenizer_path` in `--policy-options`. |
+| SmolVLA LIBERO | `--num-views 2`. Place `tokenizer.json` and `tokenizer_config.json` beside the checkpoint's processor files. The evaluator uses the checkpoint's declared state width. |
+| Cosmos-Policy LIBERO | `--state-layout quaternion --camera-orientation flip-vertical --image-keys observation/wrist_image,observation/image`. Use a prepared LIBERO checkpoint and a task from its cached instruction list. |
+
+For example, to evaluate the served Cosmos-Policy policy through WebSocket:
+
+```bash
+apxinf-robo serve --robot franka_libero --model-dir "$CKPT" --model-variant bf16 \
+  --state-layout quaternion --camera-orientation flip-vertical \
+  --image-keys observation/wrist_image,observation/image
+
+apxinf-robo eval-libero --backend websocket --model-variant bf16 \
+  --suite libero_10 --tasks 0 --trials-per-task 1 \
+  --results-jsonl results.jsonl --summary-json summary.json
+```
+
+The evaluator uses the observation and gripper conventions published by the server.
+In-process evaluation uses those same settings from its own CLI. Start a fresh ledger
+for the new model-variant interface. The ledger records model family and resolved
+variant so that runs from different families are not combined.
+
+`serve --robot policy` exposes a policy's native observation keys and full action
+vector. This can serve prepared Cosmos3-Edge DROID checkpoints, whose single-camera
+input and ten-dimensional actions require a DROID client and evaluator.
+
+[GR00T setup](https://github.com/infinigence/ApxInf/blob/5f8f684/doc/gr00t-n1.7.md) ·
+[π0-FAST assets](https://github.com/infinigence/ApxInf/blob/5f8f684/doc/pi0-fast-benchmark.md) ·
+[Cosmos-Policy preparation](https://github.com/infinigence/ApxInf/blob/5f8f684/doc/cosmos-policy.md) ·
+[Cosmos3-Edge DROID contract](https://github.com/infinigence/ApxInf/blob/5f8f684/doc/cosmos3-edge.md)
 
 
 ## Benchmark
@@ -469,7 +510,7 @@ That is the published protocol: all 10 LIBERO-10 tasks x 50 episodes at seed 7
 regression can be attributed to the engine, the processors, or the transport.
 
 ```bash
-python scripts/bench_pi05.py --model-dir <path-to-model> --precision bf16 --layer l1,l2
+python scripts/bench_pi05.py --model-dir <path-to-model> --model-variant bf16 --layer l1,l2
 ```
 
 - `--layer` selects any subset of `l1` (bare model), `l2` (engine policy), `l3`

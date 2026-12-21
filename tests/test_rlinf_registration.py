@@ -10,7 +10,7 @@ They are worth their own tests because they are the only two places that touch a
 foreign contract. ``get_model``'s signature is dictated by
 ``rlinf.models._MODEL_REGISTRY`` (called as ``builder(cfg, torch_dtype)``), and a
 wrong key in the ``apxinf:`` block does not raise -- it silently falls back to a
-default, which means the wrong robot preset, the wrong precision, or a checkpoint
+default, which means the wrong robot preset, the wrong model_variant, or a checkpoint
 loaded onto the wrong device, none of which announce themselves.
 
 RLinf itself is stubbed. ``register`` needs exactly two symbols from it --
@@ -120,7 +120,7 @@ def test_every_block_key_reaches_its_own_argument(loaded):
                 "robot": "unitree_g1",
                 "model_type": "walloss",
                 "device": "cuda:3",
-                "precision": "fp8",
+                "model_variant": "fp8_dynamic",
                 "num_action_chunks": 4,
                 "action_dim": 14,
             }
@@ -132,7 +132,7 @@ def test_every_block_key_reaches_its_own_argument(loaded):
             "robot": "unitree_g1",
             "model_type": "walloss",
             "device": "cuda:3",
-            "precision": "fp8",
+            "model_variant": "fp8_dynamic",
             "num_action_chunks": 4,
             "action_dim": 14,
         }
@@ -140,9 +140,9 @@ def test_every_block_key_reaches_its_own_argument(loaded):
 
 
 def test_an_attribute_style_block_reads_the_same_as_a_mapping(loaded):
-    get_model(cfg(apxinf=Namespace(robot="unitree_g1", precision="fp8")))
+    get_model(cfg(apxinf=Namespace(robot="unitree_g1", model_variant="fp8_static")))
     assert loaded[0]["robot"] == "unitree_g1"
-    assert loaded[0]["precision"] == "fp8"
+    assert loaded[0]["model_variant"] == "fp8_static"
 
 
 def test_the_shipped_config_drives_the_builder_as_omegaconf_hands_it_over(loaded):
@@ -160,7 +160,7 @@ def test_the_shipped_config_drives_the_builder_as_omegaconf_hands_it_over(loaded
         "robot": "franka_libero",
         "model_type": "pi05",
         "device": "cuda:0",
-        "precision": "bf16",
+        "model_variant": "bf16",
         "num_action_chunks": 5,
         "action_dim": 7,
         "num_flow_steps": 5,
@@ -174,7 +174,7 @@ def test_the_shipped_config_drives_the_builder_as_omegaconf_hands_it_over(loaded
 def test_a_missing_block_still_loads_under_the_documented_defaults(loaded):
     get_model(cfg())
     assert loaded[0]["robot"] == "franka_libero"
-    assert loaded[0]["precision"] == "bf16"
+    assert loaded[0]["model_variant"] == "bf16"
     assert loaded[0]["device"] == "cuda:0"
 
 
@@ -187,9 +187,9 @@ def test_policy_kwargs_expand_rather_than_arriving_as_one_argument(loaded):
 
 def test_the_registry_passes_a_torch_dtype_and_it_is_ignored(loaded):
     # RLinf calls builders as ``builder(cfg, torch_dtype)``. The engine's numeric
-    # mode is a compiled kernel path chosen by ``precision``, not a torch dtype.
-    get_model(cfg(apxinf={"precision": "bf16"}), "torch.float32")
-    assert loaded[0]["precision"] == "bf16"
+    # mode is a compiled kernel path chosen by ``model_variant``, not a torch dtype.
+    get_model(cfg(apxinf={"model_variant": "bf16"}), "torch.float32")
+    assert loaded[0]["model_variant"] == "bf16"
 
 
 # --- the two model_type registries stay apart ---------------------------------

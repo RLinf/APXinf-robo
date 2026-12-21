@@ -231,9 +231,9 @@ def describe_launch(config: dict, robot: str, model_dir: pathlib.Path) -> str:
         "apxinf-robo serve",
         f"  --model-dir {model_dir}",
         f"  --robot {preset.name}",
-        # bf16 explicitly: --precision auto resolves to int8 on SM87 (Jetson
+        # bf16 explicitly: --model-variant auto resolves to int8 on SM87 (Jetson
         # Orin), which is a different numeric contract than openpi's.
-        "  --precision bf16",
+        "  --model-variant bf16",
     ]
     if model.get("discrete_state_input") and not preset.discrete_state:
         flags.append("  --discrete-state")

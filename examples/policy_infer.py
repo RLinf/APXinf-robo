@@ -47,7 +47,7 @@ def parse_args() -> argparse.Namespace:
         description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
     )
     parser.add_argument("--model-dir", required=True, type=pathlib.Path)
-    parser.add_argument("--precision", choices=("auto", "fp8", "bf16", "int8"), default="bf16")
+    parser.add_argument("--model-variant", default="bf16")
     parser.add_argument("--device", default="cuda:0")
     parser.add_argument(
         "--norm-stats",
@@ -100,7 +100,7 @@ def main() -> None:
     options = policy_kwargs(
         args.policy_options,
         device=args.device,
-        precision=args.precision,
+        model_variant=args.model_variant,
         action_dim=args.action_dim,
         metadata={"state_dim": args.state_dim} if args.state_dim else None,
     )

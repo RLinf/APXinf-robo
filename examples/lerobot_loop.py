@@ -51,7 +51,7 @@ except ImportError as exc:  # pragma: no cover - depends on the environment
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--model-dir", required=True, type=pathlib.Path)
-    parser.add_argument("--precision", choices=("auto", "fp8", "bf16", "int8"), default="bf16")
+    parser.add_argument("--model-variant", default="bf16")
     parser.add_argument("--device", default="cuda:0")
     parser.add_argument("--action-dim", type=int, default=7, help="deployable width (LIBERO=7)")
     parser.add_argument("--task", default="pick up the block")
@@ -135,7 +135,7 @@ def main() -> None:
     model = ApxInfPolicy.from_pretrained(
         args.model_dir,
         device=args.device,
-        precision=args.precision,
+        model_variant=args.model_variant,
         action_dim=(args.action_dim or None),
     )
     preprocess, postprocess = model.make_pre_post_processors()

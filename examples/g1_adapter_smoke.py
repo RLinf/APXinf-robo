@@ -54,7 +54,7 @@ def parse_args() -> argparse.Namespace:
         formatter_class=argparse.RawDescriptionHelpFormatter,
     )
     parser.add_argument("--model-dir", required=True, type=pathlib.Path)
-    parser.add_argument("--precision", choices=("auto", "fp8", "bf16", "int8"), default="bf16")
+    parser.add_argument("--model-variant", default="bf16")
     parser.add_argument("--device", default="cuda:0")
     parser.add_argument("--prompt", default="pick up the cup")
     parser.add_argument(
@@ -73,7 +73,7 @@ def main() -> None:
         args.model_dir / "model.safetensors",
         model="pi05",
         device=args.device,
-        precision=args.precision,
+        model_variant=args.model_variant,
     )
     width = model.action_dim
     identity = Unnormalizer(
@@ -88,7 +88,7 @@ def main() -> None:
         state_key=G1_KEYS.state_key,
         image_keys=G1_KEYS.image_keys,
         unnormalizer=identity,  # injected into the model's own unnormalize step
-        precision=args.precision,
+        model_variant=args.model_variant,
         device=args.device,
         metadata={"config": "pi05_UnitreeG1_groundwire", "note": "stand-in ckpt, shape-only"},
     )
@@ -136,7 +136,7 @@ def main() -> None:
         f"    timing: model={out['timing']['model_ms']:.1f}ms  "
         f"total={out['timing']['total_ms']:.1f}ms"
     )
-    print(f"    action[0] = {np.array2string(actions[0], precision=3, max_line_width=120)}")
+    print(f"    action[0] = {np.array2string(actions[0], model_variant=3, max_line_width=120)}")
     print(
         f"    gripper dims [7,15] over horizon in [0,1]? "
         f"{bool((actions[:, [7, 15]] >= 0).all() and (actions[:, [7, 15]] <= 1).all())}"

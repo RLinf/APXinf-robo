@@ -98,7 +98,7 @@ class CommonHelpersTest(unittest.TestCase):
         options = self.common.policy_kwargs(
             {"norm_key": "x2_normal", "device": "wrong", "metadata": {"deployment": "lab"}},
             device="cuda:1",
-            precision="fp8",
+            model_variant="fp8_static",
             action_dim=7,
             metadata={"robot": "myarm"},
         )
@@ -107,7 +107,7 @@ class CommonHelpersTest(unittest.TestCase):
             {
                 "norm_key": "x2_normal",
                 "device": "cuda:1",
-                "precision": "fp8",
+                "model_variant": "fp8_static",
                 "action_dim": 7,
                 "metadata": {"deployment": "lab", "robot": "myarm"},
             },
@@ -116,7 +116,7 @@ class CommonHelpersTest(unittest.TestCase):
     def test_action_dim_zero_is_left_out_rather_than_sent_as_zero(self) -> None:
         # 0 means "keep the checkpoint's full vector", which is a *missing*
         # argument downstream, not a width of zero.
-        options = self.common.policy_kwargs({}, device="cuda:0", precision="bf16")
+        options = self.common.policy_kwargs({}, device="cuda:0", model_variant="bf16")
         self.assertNotIn("action_dim", options)
 
     def test_an_observation_is_built_from_a_preset_contract(self) -> None:

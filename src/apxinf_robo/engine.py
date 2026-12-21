@@ -17,7 +17,7 @@ ApxInf exposes two interfaces, and this is where a caller picks one:
     you have a reason not to.
 
 ``interface="bare"`` (L1)
-    ``apxinf.Model.load(...)`` -> ``Model.infer_rgb(rgb_u8, layout, token_ids,
+    ``apxinf.ModelRunner.load(...)`` -> ``ModelRunner.infer_rgb(rgb_u8, layout, token_ids,
     noise=)``. The caller supplies already-preprocessed tensors. This exists for
     frameworks that bring their own transforms (RLinf's vendored openpi, for
     instance) and do not want a second implementation of them in the loop.
@@ -38,7 +38,6 @@ __all__ = [
     "load_bare_model",
     "load_random_model",
     "policy_from_random",
-    "resolve_tactics",
     "websocket_server",
     "require_apxinf",
     "INTERFACES",
@@ -108,31 +107,17 @@ def require_apxinf():
     return apxinf
 
 
-def load_policy(model_dir, **kwargs):
-    """L2: dispatch ``model_dir`` to its concrete policy.
-
-    ``kwargs`` reach the policy's ``from_pretrained`` unchanged — ``image_keys``
-    / ``state_key`` / ``prompt_key`` / ``discrete_state`` / ``action_dim`` /
-    ``device`` / ``precision`` / ``model_type`` / ``metadata`` / ...
-    """
-    apxinf = require_apxinf()
-    return apxinf.AutoPolicy.from_pretrained(model_dir, **kwargs)
-
-
-# Model families whose L2 loader resolves tuned GEMM tactics for itself.
-#
-# The tuning database is *not* per-model -- its records are keyed by the physical
-# GEMM contract (shapes, dtypes, epilogue, device), and a shape with no record
-# falls back to the provider default. What is per-model is whether the family's
-# ``from_pretrained`` opts in: ``Pi05Policy`` calls ``resolve_pi05_tactics``,
-# ``WallossPolicy`` only forwards an explicit ``tactics=``.
-#
-# L1 mirrors that list rather than always resolving, because the invariant this
-# package sells is that the two interfaces return the same numbers (tests/
-# test_parity.py). Tuning L1 for a family whose L2 is untuned would fix pi05's
-# divergence by introducing WallOSS's. Deleting this set is the right change
-# *after* the engine resolves tactics for every family.
-_TACTICS_RESOLVED_BY_L2 = frozenset({"pi05"})
+def load_policy(model_dir, *, model_variant: Optional[str] = None, **kwargs):
+    """Dispatch through AutoPolicy with the requested native variant."""
+    if "precision" in kwargs:
+        raise TypeError("use model_variant to select the model implementation")
+    if model_variant is not None:
+        kwargs["model_variant"] = model_variant
+    policy = require_apxinf().AutoPolicy.from_pretrained(model_dir, **kwargs)
+    variant = getattr(getattr(policy, "model_runner", None), "model_variant", None)
+    if variant is not None:
+        policy.metadata.setdefault("model_variant", variant)
+    return policy
 
 
 def load_bare_model(
@@ -140,36 +125,15 @@ def load_bare_model(
     *,
     model: str = "pi05",
     device: str = "cuda:0",
-    precision: str = "auto",
+    model_variant: Optional[str] = None,
     **kwargs: Any,
 ):
-    """L1: load the bare model handle, bypassing the engine's numpy chain.
-
-    The returned handle is ``unsendable`` — its CUDA context is bound to the
-    thread that created it. Load it on the thread that will call it.
-
-    For families whose L2 loader auto-selects tuned GEMM tactics, they are
-    selected here too. Without that the two interfaces are not comparable: the
-    policy interface runs the tuned kernels and a bare handle runs the defaults,
-    so the same checkpoint on byte-identical inputs returns different numbers
-    (measured at 2**-8 in the normalized domain on Thor / bf16). Both answers are
-    finite and plausible, which is what makes the difference expensive to find
-    later.
-
-    ``tactics=<path>`` overrides the selection; ``tactics=None`` forces the
-    provider defaults, which is how you measure what the tuning is worth.
-    """
-    apxinf = require_apxinf()
-    if "tactics" not in kwargs:
-        if model in _TACTICS_RESOLVED_BY_L2:
-            tactics = resolve_tactics(
-                device, precision, model_dir=model_dir, allow_missing=True
-            )
-            if tactics:
-                kwargs["tactics"] = str(tactics)
-    elif kwargs["tactics"] is None:
-        del kwargs["tactics"]
-    return apxinf.Model.load(model, str(model_dir), device, precision, **kwargs)
+    """Load a runner on the same thread that will execute it."""
+    if "precision" in kwargs:
+        raise TypeError("use model_variant to select the model implementation")
+    return require_apxinf().ModelRunner.load(
+        model, str(model_dir), device=device, model_variant=model_variant, **kwargs
+    )
 
 
 # --- checkpoint-free path ----------------------------------------------------
@@ -180,45 +144,15 @@ def load_bare_model(
 # individually rather than through one loader.
 
 
-def resolve_tactics(
-    device: str,
-    precision: str,
-    *,
-    model_dir=None,
-    override=None,
-    allow_missing: bool = False,
-):
-    """Pick the GEMM tactics file for ``device``/``precision``.
-
-    ``from_pretrained`` does this internally; ``load_bare_model`` and the random
-    path have to ask. ``model_dir`` is honoured because a checkpoint-local
-    ``tactics.json`` takes precedence over the source-tree tuning files.
-
-    This is the single place where this package touches an ApxInf *private*
-    module (``apxinf._tactics``). It is wrapped here rather than imported at the
-    call site so that promoting it to public API upstream is a one-line change,
-    and so a submodule bump that moves it breaks exactly one function.
-    """
-    require_apxinf()
-    from apxinf._tactics import resolve_pi05_tactics
-
-    extra = {} if model_dir is None else {"model_dir": pathlib.Path(model_dir)}
-    return resolve_pi05_tactics(
-        device, precision, override=override, allow_missing=allow_missing, **extra
-    )
-
-
 def load_random_model(**kwargs):
     """Build a checkpoint-free engine handle with deterministic random weights.
 
-    ``kwargs`` are ``apxinf_py.Model.random``'s: ``model`` / ``device`` /
-    ``precision`` / ``num_views`` / ``image_size`` / ``action_horizon`` /
+    ``kwargs`` are ``apxinf_py.ModelRunner.random``'s: ``model`` / ``device`` /
+    ``model_variant`` / ``num_views`` / ``image_size`` / ``action_horizon`` /
     ``action_dim`` / ``num_flow_steps`` / ``max_token_len`` / ``calibration`` /
     ``tactics`` / ``autotune`` / ``seed``.
     """
-    import apxinf_py  # lazy: only this path needs the CUDA binding at import time
-
-    return apxinf_py.Model.random(**kwargs)
+    return require_apxinf().ModelRunner.random(**kwargs)
 
 
 def policy_from_random(handle, **kwargs):
